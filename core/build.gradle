@@ -1,0 +1,41 @@
+plugins {
+    id 'java-library'
+}
+
+base {
+    archivesName = "p2p-core"
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(java_version)
+    withSourcesJar()
+}
+
+// Intentionally zero external dependencies: the whole P2P stack is pure JDK.
+
+tasks.named('jar', Jar) {
+    manifest {
+        attributes 'Main-Class': 'de.zonlykroks.p2p.server.RendezvousServer'
+    }
+}
+
+tasks.register('selfTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs the dependency-free end-to-end self test (rendezvous + tunnel + proxy).'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'de.zonlykroks.p2p.tools.SelfTest'
+    systemProperty 'p2p.debug', System.getProperty('p2p.debug') ?: 'false'
+    systemProperty 'p2p.simulateLoss', System.getProperty('p2p.simulateLoss') ?: '0'
+    dependsOn classes
+}
+
+tasks.register('rendezvous', JavaExec) {
+    group = 'application'
+    description = 'Runs the P2P rendezvous/relay server. Pass -Pp2pArgs="--port 47811".'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'de.zonlykroks.p2p.server.RendezvousServer'
+    if (project.hasProperty('p2pArgs')) {
+        args project.property('p2pArgs').toString().split('\\s+')
+    }
+    dependsOn classes
+}
