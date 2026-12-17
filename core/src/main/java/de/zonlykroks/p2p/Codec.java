@@ -1,26 +1,29 @@
 package de.zonlykroks.p2p;
 
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.SocketAddress;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Small dependency-free helpers shared by the P2P core: room codes, tokens, hex, candidate lists.
+ * Small dependency-free helpers shared by the P2P core: room codes, tokens, hex, candidate lists and
+ * the manual out-of-band offer/reply codes used to exchange hole-punching endpoints without any server.
  */
 public final class Codec {
 
     public static final int TOKEN_BYTES = 16;
     public static final int ROOM_CODE_LENGTH = 6;
-    public static final int ROOM_TAG_BYTES = 8;
-    public static final int DEFAULT_RENDEZVOUS_PORT = 47811;
 
     private static final String ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -41,8 +44,7 @@ public final class Codec {
     /** Normalizes user input like "abc-def" or " abc def " to the canonical 6 character form. */
     public static String normalizeRoomCode(String input) {
         if (input == null) return "";
-        String s = input.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "");
-        return s;
+        return input.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "");
     }
 
     public static boolean isValidRoomCode(String code) {
@@ -65,7 +67,7 @@ public final class Codec {
         return token;
     }
 
-    /** The room token is also the invite secret. It is encoded as hex so it can be put in a single invite code. */
+    /** Tokens are encoded as hex so they can be embedded into copy-pasteable invite codes. */
     public static String hex(byte[] bytes) {
         char[] out = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {
@@ -94,63 +96,118 @@ public final class Codec {
         return RANDOM.nextLong();
     }
 
-    /** Invite code handed from the host to friends: P2P1-<room>-<token>@<rendezvousHost:port>. */
-    public static String inviteCode(String room, byte[] token, InetSocketAddress rendezvous) {
-        String base = "P2P1-" + room + "-" + hex(token);
-        return rendezvous == null ? base : base + "@" + formatAddress(rendezvous);
+    // ------------------------------------------------------------------ manual offer/reply codes
+
+    /**
+     * Builds a copy-paste code carrying our candidate endpoints and room token.
+     * Role 'A' is the host's offer, role 'B' is a guest's reply. Format:
+     * {@code P2P<A|B>-<room>-<tokenHex>-<base64url(candidates)>}.
+     */
+    public static String buildCode(char role, String room, byte[] token, List<InetSocketAddress> candidates) {
+        return buildCode(role, room, token, candidates, 0L);
     }
 
-    /** Parses an invite code. Returns null if malformed. */
-    public static Invite parseInvite(String raw) {
+    public static String buildCode(char role, String room, byte[] token, List<InetSocketAddress> candidates, long peerId) {
+        char r = Character.toUpperCase(role);
+        if (r != 'A' && r != 'B') throw new IllegalArgumentException("role must be A or B");
+        String csv = formatCandidates(candidates);
+        String peerHex = String.format("%016x", peerId);
+        String payload = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString((peerHex + "|" + csv).getBytes(StandardCharsets.UTF_8));
+        return "P2P" + r + "-" + room + "-" + hex(token) + "-" + payload;
+    }
+
+    public static PeerCode parseCode(String raw) {
         if (raw == null) return null;
         String s = raw.trim();
-        InetSocketAddress rendezvous = null;
-        int at = s.lastIndexOf('@');
-        if (at >= 0) {
-            rendezvous = parseAddress(s.substring(at + 1));
-            if (rendezvous == null) return null;
-            s = s.substring(0, at).trim();
+        if (s.length() < 6 || !s.regionMatches(true, 0, "P2P", 0, 3)) return null;
+        char role = Character.toUpperCase(s.charAt(3));
+        if (role != 'A' && role != 'B') return null;
+        if (s.charAt(4) != '-') return null;
+        String rest = s.substring(5);
+        String[] parts = rest.split("-", 3);
+        if (parts.length != 3) return null;
+        String room = normalizeRoomCode(parts[0]);
+        if (!isValidRoomCode(room)) return null;
+        byte[] token;
+        try {
+            token = unhex(parts[1].trim());
+        } catch (IllegalArgumentException e) {
+            return null;
         }
-        if (s.regionMatches(true, 0, "P2P1-", 0, 5)) {
-            s = s.substring(5);
-        }
-        String[] parts = s.split("-");
-        if (parts.length == 2) {
-            String room = normalizeRoomCode(parts[0]);
-            if (!isValidRoomCode(room)) return null;
-            try {
-                byte[] token = unhex(parts[1].trim());
-                if (token.length != TOKEN_BYTES) return null;
-                return new Invite(room, token, rendezvous);
-            } catch (IllegalArgumentException e) {
-                return null;
+        if (token.length != TOKEN_BYTES) return null;
+        try {
+            String decoded = new String(Base64.getUrlDecoder().decode(parts[2].trim()), StandardCharsets.UTF_8);
+            long peerId = 0L;
+            String csv = decoded;
+            int bar = decoded.indexOf('|');
+            if (bar == 16) {
+                try {
+                    peerId = Long.parseUnsignedLong(decoded.substring(0, 16), 16);
+                    csv = decoded.substring(17);
+                } catch (NumberFormatException e) {
+                    return null;
+                }
             }
+            List<InetSocketAddress> candidates = parseCandidates(csv);
+            if (candidates.isEmpty()) return null;
+            return new PeerCode(role, room, token, candidates, peerId);
+        } catch (IllegalArgumentException e) {
+            return null;
         }
-        // also accept "<room> <tokenhex>" separated by whitespace
-        String[] ws = s.split("[\\s]+");
-        if (ws.length == 2) {
-            String room = normalizeRoomCode(ws[0]);
-            if (!isValidRoomCode(room)) return null;
-            try {
-                byte[] token = unhex(ws[1].trim());
-                if (token.length != TOKEN_BYTES) return null;
-                return new Invite(room, token, rendezvous);
-            } catch (IllegalArgumentException e) {
-                return null;
-            }
-        }
-        return null;
     }
 
-    public record Invite(String room, byte[] token, InetSocketAddress rendezvous) {
+    public record PeerCode(char role, String room, byte[] token, List<InetSocketAddress> candidates, long peerId) {
     }
 
-    /** Collects local candidate addresses for the given local port. Loopback is included for same-machine tests. */
+    // ------------------------------------------------------------------ addresses / candidates
+
+    /** Normalizes IPv4-mapped IPv6 addresses so a dual-stack socket matches plain IPv4 addresses. */
+    public static InetAddress normalizeAddress(InetAddress address) {
+        if (address instanceof Inet6Address) {
+            byte[] bytes = address.getAddress();
+            if (bytes.length == 16) {
+                boolean mapped = true;
+                for (int i = 0; i < 10; i++) {
+                    if (bytes[i] != 0) {
+                        mapped = false;
+                        break;
+                    }
+                }
+                if (mapped && (bytes[10] & 0xFF) == 0xFF && (bytes[11] & 0xFF) == 0xFF) {
+                    try {
+                        return InetAddress.getByAddress(new byte[]{bytes[12], bytes[13], bytes[14], bytes[15]});
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return address;
+    }
+
+    /** Socket address equality that tolerates IPv4 vs IPv4-mapped IPv6 representations. */
+    public static boolean sameAddress(SocketAddress a, SocketAddress b) {
+        if (a == null || b == null) return false;
+        if (a.equals(b)) return true;
+        if (!(a instanceof InetSocketAddress ia) || !(b instanceof InetSocketAddress ib)) return false;
+        if (ia.getPort() != ib.getPort()) return false;
+        InetAddress aa = ia.getAddress();
+        InetAddress ab = ib.getAddress();
+        if (aa == null || ab == null) return false;
+        return normalizeAddress(aa).equals(normalizeAddress(ab));
+    }
+
+    /**
+     * Collects local candidate addresses for the given local port, ordered for compact codes:
+     * IPv4 first (LAN + loopback), then up to two global IPv6 addresses and one ULA address.
+     */
     public static List<InetSocketAddress> localCandidates(int localPort) {
-        List<InetSocketAddress> result = new ArrayList<>();
+        List<InetSocketAddress> v4 = new ArrayList<>();
+        List<InetSocketAddress> v6Global = new ArrayList<>();
+        List<InetSocketAddress> v6Ula = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-            while (interfaces != null && interfaces.hasMoreElements()) {
+            while (interfaces.hasMoreElements()) {
                 NetworkInterface ni = interfaces.nextElement();
                 try {
                     if (!ni.isUp()) continue;
@@ -160,15 +217,27 @@ public final class Codec {
                 Enumeration<InetAddress> addresses = ni.getInetAddresses();
                 while (addresses.hasMoreElements()) {
                     InetAddress addr = addresses.nextElement();
-                    // The tunnel socket is an IPv4 DatagramChannel for now, so only advertise IPv4 candidates.
-                    if (!(addr instanceof Inet4Address)) continue;
                     if (addr.isMulticastAddress() || addr.isAnyLocalAddress()) continue;
-                    result.add(new InetSocketAddress(addr, localPort));
+                    if (addr instanceof Inet4Address) {
+                        v4.add(new InetSocketAddress(addr, localPort));
+                    } else if (addr instanceof Inet6Address) {
+                        // Link-local needs a scope id, loopback ::1 is not useful to advertise.
+                        if (addr.isLinkLocalAddress() || addr.isLoopbackAddress()) continue;
+                        byte first = addr.getAddress()[0];
+                        if ((first & 0xFE) == 0xFC) {
+                            v6Ula.add(new InetSocketAddress(addr, localPort));
+                        } else {
+                            v6Global.add(new InetSocketAddress(addr, localPort));
+                        }
+                    }
                 }
             }
         } catch (SocketException | RuntimeException ignored) {
             // fall through with whatever we have
         }
+        List<InetSocketAddress> result = new ArrayList<>(v4);
+        if (!v6Global.isEmpty()) addCandidate(result, v6Global.getFirst());
+        if (!v6Ula.isEmpty()) addCandidate(result, v6Ula.getFirst());
         if (result.isEmpty()) {
             try {
                 result.add(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), localPort));
@@ -176,6 +245,15 @@ public final class Codec {
             }
         }
         return result;
+    }
+
+    /** Adds a candidate at the front if no equivalent address is already present. */
+    public static void addCandidate(List<InetSocketAddress> candidates, InetSocketAddress address) {
+        if (address == null) return;
+        for (InetSocketAddress existing : candidates) {
+            if (sameAddress(existing, address)) return;
+        }
+        candidates.addFirst(address);
     }
 
     /** Formats "ip:port" or "[ipv6]:port". */
@@ -210,11 +288,35 @@ public final class Codec {
         }
     }
 
+    /** Parses a bare IP address (v4 or v6, no port). Returns null if invalid. */
+    public static InetAddress parseIp(String s) {
+        if (s == null) return null;
+        s = s.trim();
+        if (s.isEmpty()) return null;
+        if (s.indexOf(':') >= 0 || s.matches("[0-9.]+")) {
+            try {
+                // literal IP only, never trigger DNS lookups for hostnames
+                if (s.indexOf(':') < 0) {
+                    String[] parts = s.split("\\.");
+                    if (parts.length != 4) return null;
+                    for (String p : parts) {
+                        int v = Integer.parseInt(p);
+                        if (v < 0 || v > 255) return null;
+                    }
+                }
+                return InetAddress.getByName(s);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     public static String formatCandidates(List<InetSocketAddress> candidates) {
         if (candidates == null || candidates.isEmpty()) return "-";
         StringBuilder sb = new StringBuilder();
         for (InetSocketAddress c : candidates) {
-            if (sb.length() > 0) sb.append(',');
+            if (!sb.isEmpty()) sb.append(',');
             sb.append(formatAddress(c));
         }
         return sb.toString();

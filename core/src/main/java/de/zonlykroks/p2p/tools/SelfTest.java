@@ -3,7 +3,6 @@ package de.zonlykroks.p2p.tools;
 import de.zonlykroks.p2p.Codec;
 import de.zonlykroks.p2p.guest.TunnelGuest;
 import de.zonlykroks.p2p.host.TunnelHost;
-import de.zonlykroks.p2p.server.RendezvousServer;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -17,70 +16,178 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * End-to-end self test requiring no test framework: starts the rendezvous server, a TCP echo server
- * pretending to be the LAN Minecraft server, a tunnel host and tunnel guests, then echoes data over
- * both the direct UDP path and the forced relay path.
+ * End-to-end self test requiring no test framework and no server: a fake LAN echo server, a tunnel host
+ * with an offer code, a guest with a reply code, then UDP hole punching on both sides and echoed data.
  */
 public final class SelfTest {
 
-    public static void main(String[] args) throws Exception {
-        int port = freePort();
-        RendezvousServer server = new RendezvousServer(port);
-        server.start();
-        System.out.println("[selftest] rendezvous on port " + port);
+    static void main(String[] args) throws Exception {
+        testCodecRoundTrip();
 
         ServerSocket echo = startEchoServer();
         int echoPort = echo.getLocalPort();
         System.out.println("[selftest] fake LAN server on 127.0.0.1:" + echoPort);
 
         try {
-            // ---------- direct path ----------
-            {
-                String room = Codec.newRoomCode();
-                byte[] token = Codec.newToken();
-                InetSocketAddress rendezvous = new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
-                TunnelHost host = TunnelHost.start(room, token, rendezvous, echoPort, s -> System.out.println("  host " + s));
-                TunnelGuest guest = null;
-                try {
-                    guest = TunnelGuest.connect(room, token, rendezvous, false, s -> System.out.println("  guest " + s));
-                    testEcho(guest.localPort(), 512 * 1024);
-                    if (guest.lastConnectionWasRelay()) throw new AssertionError("expected direct path on loopback");
-                    System.out.println("[selftest] direct path OK (512 KiB echo)");
-
-                    // multiple concurrent connections through the same guest proxy
-                    testConcurrent(guest.localPort(), 4, 64 * 1024);
-                    System.out.println("[selftest] direct path concurrent connections OK");
-                } finally {
-                    if (guest != null) guest.close();
-                    host.close();
+            String room = Codec.newRoomCode();
+            byte[] token = Codec.newToken();
+            TunnelHost host = TunnelHost.start(room, token, echoPort, null, s -> System.out.println("  host " + s));
+            TunnelGuest guest = null;
+            TunnelGuest guest2 = null;
+            TunnelGuest guest3 = null;
+            try {
+                String offerCode = host.offerCode();
+                Codec.PeerCode offer = Codec.parseCode(offerCode);
+                if (offer == null || offer.role() != 'A' || !offer.room().equals(room) || !MessageDigest.isEqual(offer.token(), token)) {
+                    throw new AssertionError("offer code roundtrip failed");
                 }
-            }
+                System.out.println("[selftest] offer code length: " + offerCode.length());
 
-            // ---------- relay path ----------
-            {
-                String room = Codec.newRoomCode();
-                byte[] token = Codec.newToken();
-                InetSocketAddress rendezvous = new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
-                TunnelHost host = TunnelHost.start(room, token, rendezvous, echoPort, s -> System.out.println("  host " + s));
-                TunnelGuest guest = null;
-                try {
-                    guest = TunnelGuest.connect(room, token, rendezvous, true, s -> System.out.println("  guest " + s));
-                    testEcho(guest.localPort(), 256 * 1024);
-                    if (!guest.lastConnectionWasRelay()) throw new AssertionError("expected relay path when forced");
-                    System.out.println("[selftest] relay path OK (256 KiB echo)");
-                } finally {
-                    if (guest != null) guest.close();
-                    host.close();
+                guest = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, s -> System.out.println("  guest " + s));
+                String replyCode = guest.replyCode();
+                Codec.PeerCode reply = Codec.parseCode(replyCode);
+                if (reply == null || reply.role() != 'B' || !reply.room().equals(room) || !MessageDigest.isEqual(reply.token(), token)) {
+                    throw new AssertionError("reply code roundtrip failed");
                 }
-            }
+                System.out.println("[selftest] reply code length: " + replyCode.length());
 
+                if (host.addGuestReply("P2PB-garbage") == null) throw new AssertionError("malformed reply accepted");
+                if (host.addGuestReply(reserveReply(room, token)) == null) {
+                    throw new AssertionError("reply for a different session token was accepted");
+                }
+                String error = host.addGuestReply(replyCode);
+                if (error != null) throw new AssertionError("valid reply rejected: " + error);
+
+                AtomicBoolean hostReady = new AtomicBoolean();
+                guest.setOnHostReady(() -> hostReady.set(true));
+
+                testEcho(guest.localPort(), 512 * 1024);
+                System.out.println("[selftest] hole-punched direct path OK (512 KiB echo)");
+
+                long readyDeadline = System.currentTimeMillis() + 3000;
+                while (!hostReady.get() && System.currentTimeMillis() < readyDeadline) {
+                    Thread.sleep(20);
+                }
+                if (!hostReady.get()) throw new AssertionError("onHostReady callback never fired");
+                System.out.println("[selftest] host punch detection OK");
+
+                testConcurrent(guest.localPort(), 4, 64 * 1024);
+                System.out.println("[selftest] concurrent connections OK");
+
+                // Multiple friends: every guest gets its own reply code; the host accepts them all.
+                guest2 = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, s -> System.out.println("  guest2 " + s));
+                guest3 = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, s -> System.out.println("  guest3 " + s));
+                String err2 = host.addGuestReply(guest2.replyCode());
+                String err3 = host.addGuestReply(guest3.replyCode());
+                if (err2 != null) throw new AssertionError("guest2 reply rejected: " + err2);
+                if (err3 != null) throw new AssertionError("guest3 reply rejected: " + err3);
+
+                // Live online state: hold one open tunnel connection for guest2 and verify the host reports it.
+                Socket held = new Socket(InetAddress.getLoopbackAddress(), guest2.localPort());
+                try {
+                    held.setSoTimeout(5000);
+                    long deadline = System.currentTimeMillis() + 5000;
+                    boolean seen = false;
+                    while (System.currentTimeMillis() < deadline && !seen) {
+                        for (TunnelHost.GuestInfo info : host.guests()) {
+                            if (info.id() == guest2.guestId() && info.connected() && info.connections() >= 1) seen = true;
+                        }
+                        if (!seen) Thread.sleep(20);
+                    }
+                    if (!seen) throw new AssertionError("host did not report live connected state for guest2");
+                    System.out.println("[selftest] live online/tunnel state OK");
+                } finally {
+                    held.close();
+                }
+
+                int[] ports = {guest.localPort(), guest2.localPort(), guest3.localPort()};
+                int[] sizes = {128 * 1024, 256 * 1024, 96 * 1024};
+                List<Thread> guests = new ArrayList<>();
+                List<Throwable> guestErrors = java.util.Collections.synchronizedList(new ArrayList<>());
+                for (int i = 0; i < ports.length; i++) {
+                    final int port = ports[i];
+                    final int size = sizes[i];
+                    Thread t = new Thread(() -> {
+                        try {
+                            testEcho(port, size);
+                        } catch (Throwable e) {
+                            guestErrors.add(e);
+                        }
+                    }, "selftest-guest-" + i);
+                    guests.add(t);
+                    t.start();
+                }
+                for (Thread t : guests) t.join();
+                if (!guestErrors.isEmpty()) throw new AssertionError("multi-guest echo failed", guestErrors.get(0));
+                System.out.println("[selftest] 3 friends echoing concurrently OK");
+
+                // Host-side friend tracking: all three are visible with sequential friend numbers.
+                List<TunnelHost.GuestInfo> infos = host.guests();
+                if (infos.size() != 3) throw new AssertionError("expected 3 tracked guests, got " + infos.size());
+                for (int i = 0; i < infos.size(); i++) {
+                    if (infos.get(i).index() != i + 1) throw new AssertionError("unexpected friend index ordering");
+                }
+                // Removing a friend drops them from the list and aborts their tunnel connections.
+                guest2.setOnHostReady(null);
+                if (!host.removeGuest(guest2.guestId())) throw new AssertionError("removeGuest returned false");
+                List<TunnelHost.GuestInfo> afterRemove = host.guests();
+                if (afterRemove.size() != 2) throw new AssertionError("expected 2 guests after removal, got " + afterRemove.size());
+                for (TunnelHost.GuestInfo info : afterRemove) {
+                    if (info.id() == guest2.guestId()) throw new AssertionError("removed guest still listed");
+                }
+                try {
+                    testEcho(guest2.localPort(), 4096);
+                    throw new AssertionError("removed guest could still echo data");
+                } catch (IOException expected) {
+                    // expected: the removed guest's tunnel connection is reset / cannot punch back in
+                }
+                System.out.println("[selftest] host friend tracking + removal OK");
+            } finally {
+                if (guest3 != null) guest3.close();
+                if (guest2 != null) guest2.close();
+                if (guest != null) guest.close();
+                host.close();
+            }
             System.out.println("[selftest] ALL TESTS PASSED");
         } finally {
-            server.close();
             echo.close();
         }
+    }
+
+    private static String reserveReply(String room, byte[] otherToken) {
+        byte[] wrongToken = otherToken.clone();
+        wrongToken[0] ^= 0x55;
+        return Codec.buildCode('B', room, wrongToken, List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 12345)));
+    }
+
+    private static void testCodecRoundTrip() {
+        String room = Codec.newRoomCode();
+        byte[] token = Codec.newToken();
+        List<InetSocketAddress> candidates = List.of(
+                new InetSocketAddress("192.168.1.50", 41234),
+                new InetSocketAddress("203.0.113.7", 41234),
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 41234));
+        long peerId = 0x1234abcdL;
+        for (char role : new char[]{'A', 'B'}) {
+            long expectedPeerId = role == 'B' ? peerId : 0L;
+            String code = Codec.buildCode(role, room, token, candidates, expectedPeerId);
+            Codec.PeerCode parsed = Codec.parseCode(code);
+            if (parsed == null) throw new AssertionError("code parse failed: " + code);
+            if (parsed.role() != role) throw new AssertionError("role mismatch");
+            if (parsed.peerId() != expectedPeerId) throw new AssertionError("peer id mismatch");
+            if (!parsed.room().equals(room)) throw new AssertionError("room mismatch");
+            if (!MessageDigest.isEqual(parsed.token(), token)) throw new AssertionError("token mismatch");
+            if (parsed.candidates().size() != candidates.size()) throw new AssertionError("candidate count mismatch");
+            for (int i = 0; i < candidates.size(); i++) {
+                if (!parsed.candidates().get(i).equals(candidates.get(i))) {
+                    throw new AssertionError("candidate mismatch at " + i);
+                }
+            }
+        }
+        System.out.println("[selftest] offer/reply code encoding OK");
     }
 
     private static void testEcho(int localPort, int size) throws Exception {
@@ -165,12 +272,5 @@ public final class SelfTest {
 
     private static byte[] sha256(byte[] data) throws Exception {
         return MessageDigest.getInstance("SHA-256").digest(data);
-    }
-
-    private static int freePort() throws IOException {
-        try (java.net.DatagramSocket socket = new java.net.DatagramSocket(0)) {
-            socket.setReuseAddress(true);
-            return socket.getLocalPort();
-        }
     }
 }

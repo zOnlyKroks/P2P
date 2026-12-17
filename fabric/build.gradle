@@ -4,6 +4,21 @@ plugins {
 }
 
 evaluationDependsOn(':core')
+
+repositories {
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'TerraformersMC'
+                url = uri('https://maven.terraformersmc.com/releases')
+            }
+        }
+        filter {
+            includeGroup('com.terraformersmc')
+        }
+    }
+}
+
 def coreOutput = project(':core').extensions.getByType(org.gradle.api.tasks.SourceSetContainer).getByName('main').output
 
 dependencies {
@@ -12,6 +27,8 @@ dependencies {
     implementation("net.fabricmc.fabric-api:fabric-api:${fabric_version}")
     // Pure-Java P2P core (no external dependencies). Bundled into the mod jar below.
     implementation files(coreOutput)
+    // Optional ModMenu integration (config screen button). Not bundled; only used when ModMenu is installed.
+    compileOnly("com.terraformersmc:modmenu:${modmenu_version}")
 }
 
 tasks.named('jar', Jar) {

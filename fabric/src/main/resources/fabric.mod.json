@@ -16,6 +16,9 @@
     "entrypoints": {
         "main": [
             "de.zonlykroks.p2p.P2PMod"
+        ],
+        "modmenu": [
+            "de.zonlykroks.p2p.client.P2PModMenu"
         ]
     },
     "mixins": [
@@ -27,5 +30,8 @@
         "fabric-api": "*",
         "minecraft": "~${minecraft_version}",
         "java": ">=${java_version}"
+    },
+    "suggests": {
+        "modmenu": "*"
     }
 }

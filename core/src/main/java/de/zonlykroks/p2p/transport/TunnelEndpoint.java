@@ -1,8 +1,11 @@
 package de.zonlykroks.p2p.transport;
 
+import de.zonlykroks.p2p.Codec;
+
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.StandardProtocolFamily;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedSelectorException;
 import java.nio.channels.DatagramChannel;
@@ -16,32 +19,32 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
  * Owns one UDP socket and multiplexes reliable {@link Connection}s over it.
  *
- * <p>Wire formats (big endian):</p>
+ * <p>All traffic is peer-to-peer; the socket only ever speaks directly to the remote peer address latched
+ * during hole punching. Wire formats (big endian):</p>
  * <pre>
- * tunnel packet:  int magic('P2P1') | byte kind | long connId | body
- *   HELLO / HELLO_ACK body: 16 byte room token
+ * tunnel packet: int magic('P2P1') | byte kind | long connId | body
+ *   HELLO / HELLO_ACK / PUNCH body: 16 byte room token
  *   DATA / ACK body: int seq | int ack | int sack | int window | byte flags | short len | payload
  *   RESET body: empty
- * relay request (client -&gt; server): int magic('P2PQ') | 8 byte room tag | 16 byte token | long target member | tunnel packet
- * relay forward (server -&gt; client): int magic('P2PR') | long source member | tunnel packet
  * </pre>
  */
 public final class TunnelEndpoint implements AutoCloseable {
 
     public static final int MAGIC_TUNNEL = 0x50325031; // P2P1
-    public static final int MAGIC_RELAY_REQ = 0x50325051; // P2PQ
-    public static final int MAGIC_RELAY_FWD = 0x50325052; // P2PR
 
     public static final byte KIND_HELLO = 1;
     public static final byte KIND_HELLO_ACK = 2;
     public static final byte KIND_DATA = 3;
     public static final byte KIND_ACK = 4;
     public static final byte KIND_RESET = 5;
+    /** Hole-punching probe: opens NAT mappings on both sides without allocating connection state. */
+    public static final byte KIND_PUNCH = 6;
 
     public static final int FLAG_FIN = 1;
     public static final int MSS = 1150;
@@ -57,24 +60,20 @@ public final class TunnelEndpoint implements AutoCloseable {
     private final Selector selector;
     private final Thread ioThread;
     private final byte[] token;
-    private final byte[] roomTag;
 
     private final Map<Long, Connection> connections = new ConcurrentHashMap<>();
 
     private volatile boolean running = true;
-    private volatile InetSocketAddress relayServerAddr;
     private volatile Consumer<Connection> connectionListener;
-    private volatile Consumer<String> peerMessageListener;
+    private volatile Consumer<InetSocketAddress> punchListener;
     private volatile Consumer<String> logListener;
+    private volatile BiConsumer<byte[], InetSocketAddress> foreignListener;
 
-    public TunnelEndpoint(byte[] token, String roomCode) throws IOException {
+    public TunnelEndpoint(byte[] token) throws IOException {
         if (token == null || token.length != 16) throw new IllegalArgumentException("token must be 16 bytes");
         this.token = token.clone();
-        this.roomTag = new byte[8];
-        byte[] roomBytes = roomCode.getBytes(StandardCharsets.US_ASCII);
-        System.arraycopy(roomBytes, 0, this.roomTag, 0, Math.min(roomBytes.length, 8));
 
-        this.channel = DatagramChannel.open();
+        this.channel = openDualStackChannel();
         this.channel.configureBlocking(false);
         this.channel.bind(new InetSocketAddress(0));
         this.channel.setOption(java.net.StandardSocketOptions.SO_RCVBUF, 1 << 20);
@@ -83,6 +82,18 @@ public final class TunnelEndpoint implements AutoCloseable {
         this.channel.register(selector, SelectionKey.OP_READ);
         this.ioThread = new Thread(this::loop, "p2p-transport-io");
         this.ioThread.setDaemon(true);
+    }
+
+    /**
+     * Opens an IPv6 socket that also accepts IPv4 (dual-stack) when the platform supports it, so a single
+     * UDP port can serve IPv4 and IPv6 candidates at the same time.
+     */
+    private static DatagramChannel openDualStackChannel() throws IOException {
+        try {
+            return DatagramChannel.open(StandardProtocolFamily.INET6);
+        } catch (IOException | UnsupportedOperationException e) {
+            return DatagramChannel.open();
+        }
     }
 
     public void start() {
@@ -97,20 +108,30 @@ public final class TunnelEndpoint implements AutoCloseable {
         }
     }
 
-    public void setRelayServer(InetSocketAddress relayServer) {
-        this.relayServerAddr = relayServer;
-    }
-
     public void setConnectionListener(Consumer<Connection> listener) {
         this.connectionListener = listener;
     }
 
-    public void setPeerMessageListener(Consumer<String> listener) {
-        this.peerMessageListener = listener;
+    /** Called when a valid hole-punching probe arrives from a remote peer candidate. */
+    public void setPunchListener(Consumer<InetSocketAddress> listener) {
+        this.punchListener = listener;
     }
 
     public void setLogListener(Consumer<String> listener) {
         this.logListener = listener;
+    }
+
+    /**
+     * Receives datagrams that are not tunnel packets (e.g. STUN answers to {@link #sendRaw}). Called on the IO
+     * thread; pass null to stop. Used only during public address discovery.
+     */
+    public void setForeignDatagramListener(BiConsumer<byte[], InetSocketAddress> listener) {
+        this.foreignListener = listener;
+    }
+
+    /** Sends an arbitrary datagram from the tunnel socket, so its reply reveals this socket's NAT mapping. */
+    public void sendRaw(byte[] datagram, InetSocketAddress target) {
+        sendDirect(datagram, target);
     }
 
     private void log(String message) {
@@ -120,56 +141,66 @@ public final class TunnelEndpoint implements AutoCloseable {
 
     // ------------------------------------------------------------------ connection management
 
-    public Connection openInitiatorDirect(long connId) {
-        Connection c = new Connection(this, connId, true);
+    public Connection openInitiator(long connId, long guestId) {
+        Connection c = new Connection(this, connId, guestId, true);
         Connection existing = connections.putIfAbsent(connId, c);
         if (existing != null) throw new IllegalStateException("connection id collision");
         return c;
     }
 
-    public Connection openInitiatorRelay(long connId, long targetMember) {
-        Connection c = new Connection(this, connId, true);
-        c.relay = true;
-        c.relayPeerMember = targetMember;
-        Connection existing = connections.putIfAbsent(connId, c);
-        if (existing != null) throw new IllegalStateException("connection id collision");
-        return c;
-    }
-
-    /** Sends a direct HELLO probe for a pending direct initiator to one candidate address. */
+    /** Sends a direct HELLO probe for a pending initiator to one candidate address. */
     public void sendHelloProbe(Connection c, InetSocketAddress target) {
-        byte[] pkt = buildHelloPacket(c.connId, KIND_HELLO);
+        byte[] pkt = buildControlPacket(c.connId, KIND_HELLO, c.guestId);
         sendDirect(pkt, target);
         c.lastSent = System.currentTimeMillis();
     }
 
-    private byte[] buildHelloPacket(long connId, byte kind) {
-        byte[] pkt = new byte[13 + 16];
+    /** Sends a token-authenticated hole-punching probe from our tunnel socket to a candidate. */
+    public void sendPunch(InetSocketAddress target) {
+        if (target == null) return;
+        sendDirect(buildControlPacket(0, KIND_PUNCH, 0), target);
+    }
+
+    private byte[] buildControlPacket(long connId, byte kind, long guestId) {
+        boolean punch = kind == KIND_PUNCH;
+        byte[] pkt = new byte[punch ? 13 + 16 : 13 + 16 + 8];
         putInt(pkt, 0, MAGIC_TUNNEL);
         pkt[4] = kind;
         putLong(pkt, 5, connId);
         System.arraycopy(token, 0, pkt, 13, 16);
+        if (!punch) putLong(pkt, 29, guestId);
         return pkt;
     }
 
-    void sendHello(Connection c, InetSocketAddress directTarget) {
-        byte[] pkt = buildHelloPacket(c.connId, KIND_HELLO);
-        if (directTarget != null) {
-            sendDirect(pkt, directTarget);
-            c.lastSent = System.currentTimeMillis();
-        } else {
-            transmit(c, pkt);
+    private void sendHelloAck(Connection c) {
+        byte[] pkt = buildControlPacket(c.connId, KIND_HELLO_ACK, c.guestId);
+        if (c.directRemote != null) sendDirect(pkt, c.directRemote);
+    }
+
+    /** Aborts every active connection belonging to the given guest (used when the host removes a friend). */
+    public void closeConnectionsForGuest(long guestId) {
+        if (guestId == 0) return;
+        for (Connection c : new ArrayList<>(connections.values())) {
+            if (c.guestId == guestId) {
+                closeConnection(c, true);
+            }
         }
     }
 
-    private void sendHelloAck(Connection c) {
-        transmit(c, buildHelloPacket(c.connId, KIND_HELLO_ACK));
+    /** Number of currently open tunnel connections belonging to a guest (used for live online state). */
+    public int openConnectionCount(long guestId) {
+        if (guestId == 0) return 0;
+        int count = 0;
+        for (Connection c : connections.values()) {
+            if (c.guestId == guestId && c.open && !c.dead && !c.reset) count++;
+        }
+        return count;
     }
 
     void sendAck(Connection c) {
         byte[] pkt = new byte[HEADER_LEN];
         buildStreamHeader(c, pkt, KIND_ACK, 0, 0);
-        transmit(c, pkt);
+        if (c.directRemote != null) sendDirect(pkt, c.directRemote);
     }
 
     void sendData(Connection c, Connection.Sent s) {
@@ -177,7 +208,7 @@ public final class TunnelEndpoint implements AutoCloseable {
         buildStreamHeader(c, pkt, KIND_DATA, s.seq, s.fin ? FLAG_FIN : 0);
         putShort(pkt, 30, s.payload.length);
         if (s.payload.length > 0) System.arraycopy(s.payload, 0, pkt, HEADER_LEN, s.payload.length);
-        transmit(c, pkt);
+        if (c.directRemote != null) sendDirect(pkt, c.directRemote);
         c.lastSent = System.currentTimeMillis();
     }
 
@@ -192,16 +223,6 @@ public final class TunnelEndpoint implements AutoCloseable {
         pkt[29] = (byte) flags;
     }
 
-    private void transmit(Connection c, byte[] pkt) {
-        if (c.relay) {
-            sendRelay(pkt, c.relayPeerMember);
-            c.lastSent = System.currentTimeMillis();
-        } else if (c.directRemote != null) {
-            sendDirect(pkt, c.directRemote);
-            c.lastSent = System.currentTimeMillis();
-        }
-    }
-
     private void sendDirect(byte[] pkt, SocketAddress addr) {
         if (addr == null) return;
         if (SIMULATED_LOSS > 0 && java.util.concurrent.ThreadLocalRandom.current().nextDouble() < SIMULATED_LOSS) return;
@@ -212,41 +233,13 @@ public final class TunnelEndpoint implements AutoCloseable {
         }
     }
 
-    private void sendRelay(byte[] payload, long targetMember) {
-        InetSocketAddress srv = relayServerAddr;
-        if (srv == null || targetMember < 0) return;
-        if (SIMULATED_LOSS > 0 && java.util.concurrent.ThreadLocalRandom.current().nextDouble() < SIMULATED_LOSS) return;
-        ByteBuffer buf = ByteBuffer.allocate(4 + 8 + 16 + 8 + payload.length);
-        buf.putInt(MAGIC_RELAY_REQ);
-        buf.put(roomTag, 0, 8);
-        buf.put(token, 0, 16);
-        buf.putLong(targetMember);
-        buf.put(payload);
-        buf.flip();
-        try {
-            channel.send(buf, srv);
-        } catch (IOException e) {
-            log("relay send failed: " + e.getMessage());
-        }
-    }
-
-    /** Sends a plain text control message (rendezvous BIND/registration) from the same UDP socket. */
-    public void sendText(String line, InetSocketAddress address) {
-        if (address == null) return;
-        try {
-            channel.send(ByteBuffer.wrap(line.getBytes(StandardCharsets.US_ASCII)), address);
-        } catch (IOException e) {
-            log("control send failed: " + e.getMessage());
-        }
-    }
-
     public void closeConnection(Connection c, boolean sendReset) {
-        if (sendReset && !c.dead && !c.reset) {
+        if (sendReset && !c.dead && !c.reset && c.directRemote != null) {
             byte[] pkt = new byte[13];
             putInt(pkt, 0, MAGIC_TUNNEL);
             pkt[4] = KIND_RESET;
             putLong(pkt, 5, c.connId);
-            transmit(c, pkt);
+            sendDirect(pkt, c.directRemote);
         }
         c.reset = true;
         c.dead = true;
@@ -306,7 +299,6 @@ public final class TunnelEndpoint implements AutoCloseable {
             }
         }
 
-        // Send resets on shutdown
         for (Connection c : new ArrayList<>(connections.values())) {
             closeConnection(c, true);
         }
@@ -344,34 +336,22 @@ public final class TunnelEndpoint implements AutoCloseable {
     }
 
     private void handleDatagram(byte[] data, SocketAddress src) {
-        if (data.length >= 4) {
-            int magic = readInt(data, 0);
-            if (magic == MAGIC_TUNNEL) {
-                handleTunnel(data, src, false, -1);
-                return;
-            }
-            if (magic == MAGIC_RELAY_FWD) {
-                InetSocketAddress srv = relayServerAddr;
-                if (srv != null && srv.equals(src) && data.length >= 12) {
-                    long srcMember = readLong(data, 4);
-                    byte[] inner = Arrays.copyOfRange(data, 12, data.length);
-                    handleTunnel(inner, null, true, srcMember);
-                }
-                return;
-            }
-            if (magic == MAGIC_RELAY_REQ) {
-                return; // clients do not serve relay requests
+        if (data.length >= 4 && readInt(data, 0) == MAGIC_TUNNEL) {
+            handleTunnel(data, src);
+            return;
+        }
+        BiConsumer<byte[], InetSocketAddress> listener = foreignListener;
+        if (listener != null && src instanceof InetSocketAddress srcAddr) {
+            try {
+                listener.accept(data, srcAddr);
+            } catch (RuntimeException e) {
+                log("foreign datagram listener failed: " + e);
             }
         }
-        // Text control message from rendezvous server
-        String text = new String(data, StandardCharsets.US_ASCII);
-        if (text.startsWith("PEER ")) {
-            Consumer<String> listener = peerMessageListener;
-            if (listener != null) listener.accept(text);
-        }
+        // Anything else is ignored: only peers (and STUN servers during discovery) talk to this socket.
     }
 
-    private void handleTunnel(byte[] data, SocketAddress src, boolean fromRelay, long relaySrcMember) {
+    private void handleTunnel(byte[] data, SocketAddress src) {
         if (data.length < 13) return;
         if (readInt(data, 0) != MAGIC_TUNNEL) return;
         int kind = data[4] & 0xFF;
@@ -379,25 +359,32 @@ public final class TunnelEndpoint implements AutoCloseable {
         long now = System.currentTimeMillis();
 
         switch (kind) {
-            case KIND_HELLO -> handleHello(data, src, fromRelay, relaySrcMember, connId, now);
-            case KIND_HELLO_ACK -> handleHelloAck(data, src, fromRelay, relaySrcMember, connId, now);
-            case KIND_DATA, KIND_ACK -> handleStream(data, src, fromRelay, relaySrcMember, connId, kind, now);
+            case KIND_PUNCH -> {
+                // Receiving a valid punch packet opens our NAT mapping toward src; notify listeners (e.g. the
+                // guest UI waits for the host's punch before telling Minecraft to connect). Never reply here.
+                if (tokenMatches(data, 13) && src instanceof InetSocketAddress srcAddr) {
+                    Consumer<InetSocketAddress> listener = punchListener;
+                    if (listener != null) {
+                        try {
+                            listener.accept(srcAddr);
+                        } catch (RuntimeException e) {
+                            log("punch listener failed: " + e);
+                        }
+                    }
+                }
+            }
+            case KIND_HELLO -> handleHello(data, src, connId, now);
+            case KIND_HELLO_ACK -> handleHelloAck(data, src, connId, now);
+            case KIND_DATA, KIND_ACK -> handleStream(data, src, connId, kind, now);
             case KIND_RESET -> {
                 Connection c = connections.get(connId);
-                if (c == null || !sourceMatches(c, src, fromRelay, relaySrcMember)) return;
+                if (c == null || !(src instanceof InetSocketAddress)) return;
+                if (c.directRemote != null && !Codec.sameAddress(c.directRemote, src)) return;
                 closeConnection(c, false);
             }
             default -> {
             }
         }
-    }
-
-    private boolean sourceMatches(Connection c, SocketAddress src, boolean fromRelay, long relaySrcMember) {
-        if (fromRelay) {
-            return c.relay && c.relayPeerMember == relaySrcMember;
-        }
-        if (c.relay) return false;
-        return c.directRemote != null && c.directRemote.equals(src);
     }
 
     private boolean tokenMatches(byte[] data, int offset) {
@@ -406,24 +393,22 @@ public final class TunnelEndpoint implements AutoCloseable {
         return MessageDigest.isEqual(received, token);
     }
 
-    private void handleHello(byte[] data, SocketAddress src, boolean fromRelay, long relaySrcMember, long connId, long now) {
+    private void handleHello(byte[] data, SocketAddress src, long connId, long now) {
+        if (data.length < 13 + 16 + 8) return;
         if (!tokenMatches(data, 13)) return;
+        if (!(src instanceof InetSocketAddress)) return;
+        long guestId = readLong(data, 29);
         Connection c = connections.get(connId);
         boolean created = false;
         if (c == null) {
-            c = new Connection(this, connId, false);
-            if (fromRelay) {
-                if (relaySrcMember < 0) return;
-                c.relay = true;
-                c.relayPeerMember = relaySrcMember;
-            } else {
-                c.directRemote = (InetSocketAddress) src;
-            }
+            c = new Connection(this, connId, guestId, false);
+            c.directRemote = (InetSocketAddress) src;
             c.open = true;
             connections.put(connId, c);
             created = true;
         } else {
-            if (!sourceMatches(c, src, fromRelay, relaySrcMember)) return;
+            if (c.guestId != guestId) return;
+            c.directRemote = (InetSocketAddress) src;
             c.open = true;
         }
         c.lastHeard = now;
@@ -440,17 +425,16 @@ public final class TunnelEndpoint implements AutoCloseable {
         }
     }
 
-    private void handleHelloAck(byte[] data, SocketAddress src, boolean fromRelay, long relaySrcMember, long connId, long now) {
+    private void handleHelloAck(byte[] data, SocketAddress src, long connId, long now) {
+        if (data.length < 13 + 16 + 8) return;
         if (!tokenMatches(data, 13)) return;
+        long guestId = readLong(data, 29);
         Connection c = connections.get(connId);
         if (c == null || !c.initiator || c.open || c.dead) return;
-        if (fromRelay) {
-            if (!c.relay || c.relayPeerMember != relaySrcMember) return;
-        } else {
-            if (c.relay) return;
-            if (c.directRemote != null && !c.directRemote.equals(src)) return;
-            c.directRemote = (InetSocketAddress) src;
-        }
+        if (c.guestId != guestId) return;
+        if (!(src instanceof InetSocketAddress)) return;
+        if (c.directRemote != null && !Codec.sameAddress(c.directRemote, src)) return;
+        c.directRemote = (InetSocketAddress) src;
         c.open = true;
         c.lastHeard = now;
         if (c.openNotified.compareAndSet(false, true)) {
@@ -460,11 +444,16 @@ public final class TunnelEndpoint implements AutoCloseable {
         }
     }
 
-    private void handleStream(byte[] data, SocketAddress src, boolean fromRelay, long relaySrcMember, long connId, int kind, long now) {
+    private void handleStream(byte[] data, SocketAddress src, long connId, int kind, long now) {
         if (data.length < HEADER_LEN) return;
         Connection c = connections.get(connId);
         if (c == null || !c.open || c.dead) return;
-        if (!sourceMatches(c, src, fromRelay, relaySrcMember)) return;
+        if (!(src instanceof InetSocketAddress srcAddr)) return;
+        // Allow endpoint roaming: if a valid packet for this connection arrives from a different address
+        // (multi-homed hosts, NAT rebinding), latch the new path instead of black-holing the stream.
+        if (!Codec.sameAddress(c.directRemote, src)) {
+            c.directRemote = srcAddr;
+        }
 
         int seq = readInt(data, 13);
         int ack = readInt(data, 17);

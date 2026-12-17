@@ -11,17 +11,11 @@ java {
     withSourcesJar()
 }
 
-// Intentionally zero external dependencies: the whole P2P stack is pure JDK.
-
-tasks.named('jar', Jar) {
-    manifest {
-        attributes 'Main-Class': 'de.zonlykroks.p2p.server.RendezvousServer'
-    }
-}
+// Intentionally zero external dependencies: the whole P2P stack (incl. PCP/NAT-PMP/UPnP/STUN) is pure JDK.
 
 tasks.register('selfTest', JavaExec) {
     group = 'verification'
-    description = 'Runs the dependency-free end-to-end self test (rendezvous + tunnel + proxy).'
+    description = 'Runs the dependency-free end-to-end self test (offer/reply codes + UDP hole punching + proxy).'
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'de.zonlykroks.p2p.tools.SelfTest'
     systemProperty 'p2p.debug', System.getProperty('p2p.debug') ?: 'false'
@@ -29,13 +23,11 @@ tasks.register('selfTest', JavaExec) {
     dependsOn classes
 }
 
-tasks.register('rendezvous', JavaExec) {
-    group = 'application'
-    description = 'Runs the P2P rendezvous/relay server. Pass -Pp2pArgs="--port 47811".'
+tasks.register('natProbe', JavaExec) {
+    group = 'verification'
+    description = 'Finds this machine\'s public address via PCP/NAT-PMP, UPnP and STUN, then removes any port forward. -Pmethods=pcp,upnp,public'
     classpath = sourceSets.main.runtimeClasspath
-    mainClass = 'de.zonlykroks.p2p.server.RendezvousServer'
-    if (project.hasProperty('p2pArgs')) {
-        args project.property('p2pArgs').toString().split('\\s+')
-    }
+    mainClass = 'de.zonlykroks.p2p.tools.NatProbe'
+    args((project.findProperty('methods') ?: 'pcp,upnp,public').toString())
     dependsOn classes
 }

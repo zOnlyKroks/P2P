@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.TreeMap;
@@ -26,11 +25,10 @@ public final class Connection {
 
     final TunnelEndpoint endpoint;
     final long connId;
+    final long guestId;
     final boolean initiator;
 
-    // Path state
-    volatile boolean relay;
-    volatile long relayPeerMember = -1;
+    // Path state (latched remote endpoint after hole punching succeeds)
     volatile InetSocketAddress directRemote;
     volatile boolean open;
     volatile boolean dead;
@@ -48,7 +46,6 @@ public final class Connection {
     private final ArrayDeque<byte[]> delivered = new ArrayDeque<>();
     private int deliveredOffset;
     private boolean inputClosed;
-    private boolean finReceived;
 
     // Sender
     private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
@@ -105,19 +102,16 @@ public final class Connection {
         }
     };
 
-    Connection(TunnelEndpoint endpoint, long connId, boolean initiator) {
+    Connection(TunnelEndpoint endpoint, long connId, long guestId, boolean initiator) {
         this.endpoint = endpoint;
         this.connId = connId;
+        this.guestId = guestId;
         this.initiator = initiator;
         this.lastHeard = System.currentTimeMillis();
     }
 
-    public long connId() {
-        return connId;
-    }
-
-    public boolean isRelay() {
-        return relay;
+    public long guestId() {
+        return guestId;
     }
 
     public boolean isOpen() {
@@ -240,7 +234,6 @@ public final class Connection {
             }
             if (in.fin) {
                 inputClosed = true;
-                finReceived = true;
                 break; // anything after FIN is irrelevant
             }
         }
@@ -330,7 +323,7 @@ public final class Connection {
             rttvar = (3 * rttvar + diff) / 4;
             srtt = (7 * srtt + sample) / 8;
         }
-        rto = Math.max(150, Math.min(3000, srtt + Math.max(50, 4 * rttvar)));
+        rto = Math.clamp(srtt + Math.max(50, 4 * rttvar), 150, 3000);
     }
 
     private long rtoFor(Sent s) {
@@ -338,18 +331,10 @@ public final class Connection {
         return Math.min(5000, rto << shift);
     }
 
-    synchronized long rtoMillis() {
-        return rto;
-    }
-
-    synchronized long srttMillis() {
-        return srtt;
-    }
-
     // ------------------------------------------------------------------ IO loop hooks
 
     private static final boolean DEBUG = Boolean.getBoolean("p2p.debug");
-    private long lastDebug;
+    private long lastDebug = System.currentTimeMillis();
 
     /** Drives timers and returns true if the connection is still alive. Runs on the endpoint IO thread. */
     boolean tick(long now) {
@@ -357,19 +342,12 @@ public final class Connection {
         if (DEBUG && now - lastDebug >= 1000) {
             lastDebug = now;
             synchronized (this) {
-                System.err.println("[conn " + connId + (initiator ? " init" : " resp") + (relay ? " relay" : " direct")
+                System.err.println("[conn " + connId + (initiator ? " init" : " resp")
                         + "] open=" + open + " cwnd=" + String.format("%.1f", cwnd) + " unacked=" + unacked.size()
                         + " pending=" + pendingBytes + " nextSeq=" + nextSeq + " peerAck=" + peerAck
                         + " peerWin=" + peerWindow + " recvNext=" + recvNext + " ooo=" + incoming.size()
                         + " delivered=" + delivered.size() + " finQ=" + finQueued + " finA=" + finAdded
                         + " rto=" + rto + " lastHeard=" + (now - lastHeard));
-            }
-        }
-
-        if (initiator && !open && relay) {
-            if (now - lastHelloSent >= 250) {
-                lastHelloSent = now;
-                endpoint.sendHello(this, null);
             }
         }
 
@@ -450,6 +428,7 @@ public final class Connection {
         int written = 0;
         while (written < take) {
             byte[] head = pending.peek();
+            assert head != null;
             int avail = head.length - pendingOffset;
             int n = Math.min(avail, take - written);
             System.arraycopy(head, pendingOffset, out, written, n);
@@ -465,19 +444,7 @@ public final class Connection {
         return out;
     }
 
-    synchronized boolean hasPending() {
-        return pendingBytes > 0;
-    }
-
-    static final class Incoming {
-        final byte[] payload;
-        final boolean fin;
-
-        Incoming(byte[] payload, boolean fin) {
-            this.payload = payload;
-            this.fin = fin;
-        }
-    }
+    record Incoming(byte[] payload, boolean fin) {}
 
     static final class Sent {
         final int seq;
