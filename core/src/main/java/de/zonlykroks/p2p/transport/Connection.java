@@ -9,13 +9,7 @@ import java.util.Arrays;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * A single reliable, ordered byte stream carried over UDP by {@link TunnelEndpoint}.
- *
- * <p>One connection is created per proxied TCP connection. The protocol is a compact selective-repeat
- * ARQ: segment sequence numbers, cumulative ACK plus a 32 bit SACK mask, RTT based retransmission
- * timeout, AIMD congestion window and receiver advertised flow-control window.</p>
- */
+/** Reliable ordered byte stream over UDP: selective-repeat ARQ with a 32 bit SACK mask and AIMD congestion control. */
 public final class Connection {
 
     static final int RECV_WINDOW = 256;
@@ -34,20 +28,17 @@ public final class Connection {
     volatile boolean dead;
     volatile boolean reset;
 
-    // Handshake / liveness
     long lastHelloSent;
     volatile long lastHeard;
     volatile long lastSent;
     final AtomicBoolean openNotified = new AtomicBoolean();
 
-    // Receiver
     private int recvNext;
     private final TreeMap<Integer, Incoming> incoming = new TreeMap<>();
     private final ArrayDeque<byte[]> delivered = new ArrayDeque<>();
     private int deliveredOffset;
     private boolean inputClosed;
 
-    // Sender
     private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
     private int pendingOffset;
     private long pendingBytes;
@@ -134,8 +125,6 @@ public final class Connection {
         return outputStream;
     }
 
-    // ------------------------------------------------------------------ writing
-
     public void write(byte[] data, int off, int len) throws IOException {
         if (len == 0) return;
         synchronized (this) {
@@ -175,12 +164,9 @@ public final class Connection {
         endpoint.wakeup();
     }
 
-    /** Immediately aborts the connection and notifies the peer with a RESET. */
     public void closeNow() {
         endpoint.closeConnection(this, true);
     }
-
-    // ------------------------------------------------------------------ reading
 
     private int read(byte[] b, int off, int len) throws IOException {
         if (len == 0) return 0;
@@ -256,8 +242,6 @@ public final class Connection {
         return Math.max(0, RECV_WINDOW - incoming.size());
     }
 
-    // ------------------------------------------------------------------ acknowledgements
-
     /** Called on the IO thread when an ACK/DATA acknowledgement arrives from the peer. */
     void onAck(int ack, int sack, int window, long now) {
         Sent fastRetransmit = null;
@@ -330,8 +314,6 @@ public final class Connection {
         int shift = Math.min(s.retransmits, 4);
         return Math.min(5000, rto << shift);
     }
-
-    // ------------------------------------------------------------------ IO loop hooks
 
     private static final boolean DEBUG = Boolean.getBoolean("p2p.debug");
     private long lastDebug = System.currentTimeMillis();

@@ -23,10 +23,6 @@ import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * Minimal UPnP Internet Gateway Device client: SSDP discovery on the LAN, then SOAP calls to the router's
- * WANIPConnection / WANPPPConnection service for the external IP and a UDP port mapping.
- */
 final class UpnpClient {
 
     private static final InetSocketAddress SSDP = new InetSocketAddress("239.255.255.250", 1900);
@@ -56,8 +52,6 @@ final class UpnpClient {
             this.code = code;
         }
     }
-
-    // ------------------------------------------------------------------ discovery
 
     /** Finds WAN connection services of UPnP routers on the LAN. Empty if none answered in time. */
     static List<Gateway> discover(int timeoutMs, Consumer<String> log) {
@@ -129,8 +123,6 @@ final class UpnpClient {
         return gateways;
     }
 
-    // ------------------------------------------------------------------ mapping
-
     /** Maps UDP internalPort on the given router. Throws if the router refuses or sits behind another NAT. */
     static PortMapping map(Gateway gw, int internalPort, Consumer<String> log) throws IOException {
         InetAddress internalClient = NetUtil.localAddressToward(gw.router());
@@ -151,7 +143,7 @@ final class UpnpClient {
                 addPortMapping(gw, externalPort, internalPort, internalClient, lease);
                 InetSocketAddress external = new InetSocketAddress(externalIp, externalPort);
                 log.accept("[P2P] UPnP mapped UDP " + internalClient.getHostAddress() + ":" + internalPort + " -> "
-                        + Codec.formatAddress(external) + (lease == 0 ? " (permanent lease)" : " for " + lease + "s")
+                        + Codec.redact(external) + (lease == 0 ? " (permanent lease)" : " for " + lease + "s")
                         + " via " + gw.controlUrl().getHost());
                 UpnpMapping mapping = new UpnpMapping(gw, internalPort, internalClient, external, lease, log);
                 mapping.activate(lease);
@@ -211,8 +203,6 @@ final class UpnpClient {
                             + "<NewProtocol>UDP</NewProtocol>");
         }
     }
-
-    // ------------------------------------------------------------------ HTTP / SOAP
 
     private static String soap(Gateway gw, String action, String args) throws IOException {
         String body = "<?xml version=\"1.0\"?>"

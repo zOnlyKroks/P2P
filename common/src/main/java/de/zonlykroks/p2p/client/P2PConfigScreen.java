@@ -15,10 +15,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
-/**
- * Settings screen, opened from ModMenu (Fabric), the NeoForge mod list, or the P2P screen's Settings button.
- * Toggles which public address discovery methods are allowed and the LAN player cap.
- */
 public class P2PConfigScreen extends Screen {
 
     private static final int HEADER_HEIGHT = 33;
@@ -44,7 +40,7 @@ public class P2PConfigScreen extends Screen {
     private boolean publicServices;
 
     public P2PConfigScreen(Screen parent) {
-        super(Component.literal("P2P Settings"));
+        super(Component.translatable("p2p.settings.title"));
         this.parent = parent;
         this.pcp = P2PConfig.isNatPcp();
         this.upnp = P2PConfig.isNatUpnp();
@@ -61,10 +57,9 @@ public class P2PConfigScreen extends Screen {
         int right = x + width;
         int y = HEADER_HEIGHT + 10;
 
-        addSectionTitle(x, y, "Public address discovery");
+        addSectionTitle(x, y, Component.translatable("p2p.settings.discovery"));
         y += 12;
-        List<FormattedCharSequence> descLines = this.font.split(Component.literal(
-                "How your public address is found when you host or join. Turn off any method you don't want to use."), width);
+        List<FormattedCharSequence> descLines = this.font.split(Component.translatable("p2p.settings.discovery.desc"), width);
         addWrappedText(x, y, width, descLines, COLOR_LABEL);
         y += descLines.size() * 10 + 6;
 
@@ -78,35 +73,28 @@ public class P2PConfigScreen extends Screen {
         addPanel(x, cardTop, right, cardBottom, PANEL_FILL, PANEL_BORDER);
 
         addRenderableWidget(CycleButton.onOffBuilder(pcp)
-                .withTooltip(v -> Tooltip.create(Component.literal(
-                        "Ask your router for a UDP port forward using PCP, or NAT-PMP if PCP is not supported. "
-                                + "Only talks to your router. The forward is removed when you stop.")))
-                .create(innerX, btnY1, innerWidth, 20, Component.literal("PCP / NAT-PMP port forward"), (b, v) -> {
+                .withTooltip(v -> Tooltip.create(Component.translatable("p2p.settings.pcp.tooltip")))
+                .create(innerX, btnY1, innerWidth, 20, Component.translatable("p2p.settings.pcp"), (b, v) -> {
                     pcp = v;
                     save();
                 }));
 
         addRenderableWidget(CycleButton.onOffBuilder(upnp)
-                .withTooltip(v -> Tooltip.create(Component.literal(
-                        "Ask your router for a UDP port forward using UPnP. Only talks to devices on your network. "
-                                + "The forward is removed when you stop.")))
-                .create(innerX, btnY2, innerWidth, 20, Component.literal("UPnP port forward"), (b, v) -> {
+                .withTooltip(v -> Tooltip.create(Component.translatable("p2p.settings.upnp.tooltip")))
+                .create(innerX, btnY2, innerWidth, 20, Component.translatable("p2p.settings.upnp"), (b, v) -> {
                     upnp = v;
                     save();
                 }));
 
         addRenderableWidget(CycleButton.onOffBuilder(publicServices)
-                .withTooltip(v -> Tooltip.create(Component.literal(
-                        "If the router cannot help, ask public STUN servers (Cloudflare, Google) or a "
-                                + "what-is-my-IP website for your public address. These services see your IP address.")))
-                .create(innerX, btnY3, innerWidth, 20, Component.literal("Public STUN servers"), (b, v) -> {
+                .withTooltip(v -> Tooltip.create(Component.translatable("p2p.settings.stun.tooltip")))
+                .create(innerX, btnY3, innerWidth, 20, Component.translatable("p2p.settings.stun"), (b, v) -> {
                     publicServices = v;
                     save();
                 }));
         y = cardBottom + 12;
 
-        // Section: player cap
-        addSectionTitle(x, y, "Player cap");
+        addSectionTitle(x, y, Component.translatable("p2p.settings.player_cap"));
         y += 12;
         cardTop = y;
         int rowY = cardTop + CARD_PAD;
@@ -118,7 +106,7 @@ public class P2PConfigScreen extends Screen {
                     rebuildWidgets();
                 })
                 .bounds(innerX, rowY, 20, 20)
-                .tooltip(Tooltip.create(Component.literal("Lower the player cap")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.max_players.lower")))
                 .build();
         minus.active = P2PConfig.getMaxPlayers() > P2PConfig.MIN_MAX_PLAYERS;
         addRenderableWidget(minus);
@@ -128,7 +116,7 @@ public class P2PConfigScreen extends Screen {
                     rebuildWidgets();
                 })
                 .bounds(innerX + innerWidth - 20, rowY, 20, 20)
-                .tooltip(Tooltip.create(Component.literal("Raise the player cap")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.max_players.raise")))
                 .build();
         plus.active = P2PConfig.getMaxPlayers() < P2PConfig.MAX_MAX_PLAYERS;
         addRenderableWidget(plus);
@@ -137,15 +125,11 @@ public class P2PConfigScreen extends Screen {
         int valueX1 = innerX + innerWidth - 22;
         addPanel(valueX0, rowY, valueX1, rowY + 20, INNER_FILL, PANEL_BORDER);
         foregroundOps.add(g -> g.centeredText(this.font,
-                Component.literal("Max players: " + P2PConfig.getMaxPlayers()),
+                Component.translatable("p2p.max_players", P2PConfig.getMaxPlayers()),
                 (valueX0 + valueX1) / 2, rowY + 6, COLOR_TITLE));
         y = cardBottom + 12;
 
-        // Note card
-        List<FormattedCharSequence> noteLines = this.font.split(Component.literal(
-                "Changes apply the next time you open to LAN or create a reply code. Settings are saved automatically. "
-                        + "With everything off, friends can only reach you on the same network, over IPv6, "
-                        + "or through the public IPv4 you type in yourself."), innerWidth);
+        List<FormattedCharSequence> noteLines = this.font.split(Component.translatable("p2p.settings.note"), innerWidth);
         cardTop = y;
         cardBottom = cardTop + CARD_PAD + noteLines.size() * 10 + CARD_PAD - 2;
         addPanel(x, cardTop, right, cardBottom, PANEL_FILL, PANEL_BORDER);
@@ -155,10 +139,10 @@ public class P2PConfigScreen extends Screen {
                 .bounds(this.width / 2 - 100, this.height - FOOTER_HEIGHT + 7, 200, 20).build());
     }
 
-    private void addSectionTitle(int x, int y, String title) {
+    private void addSectionTitle(int x, int y, Component title) {
         foregroundOps.add(g -> {
             g.fill(x, y + 1, x + 2, y + 8, COLOR_ACCENT);
-            g.text(this.font, Component.literal(title), x + 6, y, COLOR_TITLE);
+            g.text(this.font, title, x + 6, y, COLOR_TITLE);
         });
     }
 

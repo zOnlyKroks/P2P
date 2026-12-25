@@ -18,14 +18,11 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * End-to-end self test requiring no test framework and no server: a fake LAN echo server, a tunnel host
- * with an offer code, a guest with a reply code, then UDP hole punching on both sides and echoed data.
- */
 public final class SelfTest {
 
     static void main(String[] args) throws Exception {
         testCodecRoundTrip();
+        testRedaction();
 
         ServerSocket echo = startEchoServer();
         int echoPort = echo.getLocalPort();
@@ -46,7 +43,7 @@ public final class SelfTest {
                 }
                 System.out.println("[selftest] offer code length: " + offerCode.length());
 
-                guest = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, s -> System.out.println("  guest " + s));
+                guest = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, "Alice", s -> System.out.println("  guest " + s));
                 String replyCode = guest.replyCode();
                 Codec.PeerCode reply = Codec.parseCode(replyCode);
                 if (reply == null || reply.role() != 'B' || !reply.room().equals(room) || !MessageDigest.isEqual(reply.token(), token)) {
@@ -58,7 +55,7 @@ public final class SelfTest {
                 if (host.addGuestReply(reserveReply(room, token)) == null) {
                     throw new AssertionError("reply for a different session token was accepted");
                 }
-                String error = host.addGuestReply(replyCode);
+                TunnelHost.ReplyError error = host.addGuestReply(replyCode);
                 if (error != null) throw new AssertionError("valid reply rejected: " + error);
 
                 AtomicBoolean hostReady = new AtomicBoolean();
@@ -78,10 +75,10 @@ public final class SelfTest {
                 System.out.println("[selftest] concurrent connections OK");
 
                 // Multiple friends: every guest gets its own reply code; the host accepts them all.
-                guest2 = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, s -> System.out.println("  guest2 " + s));
-                guest3 = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, s -> System.out.println("  guest3 " + s));
-                String err2 = host.addGuestReply(guest2.replyCode());
-                String err3 = host.addGuestReply(guest3.replyCode());
+                guest2 = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, "Bob_2", s -> System.out.println("  guest2 " + s));
+                guest3 = TunnelGuest.prepare(offer.room(), offer.token(), offer.candidates(), null, "", s -> System.out.println("  guest3 " + s));
+                TunnelHost.ReplyError err2 = host.addGuestReply(guest2.replyCode());
+                TunnelHost.ReplyError err3 = host.addGuestReply(guest3.replyCode());
                 if (err2 != null) throw new AssertionError("guest2 reply rejected: " + err2);
                 if (err3 != null) throw new AssertionError("guest3 reply rejected: " + err3);
 
@@ -130,6 +127,8 @@ public final class SelfTest {
                 for (int i = 0; i < infos.size(); i++) {
                     if (infos.get(i).index() != i + 1) throw new AssertionError("unexpected friend index ordering");
                 }
+                List<String> names = infos.stream().map(TunnelHost.GuestInfo::name).toList();
+                if (!names.equals(List.of("Alice", "Bob_2", ""))) throw new AssertionError("unexpected friend names: " + names);
                 // Removing a friend drops them from the list and aborts their tunnel connections.
                 guest2.setOnHostReady(null);
                 if (!host.removeGuest(guest2.guestId())) throw new AssertionError("removeGuest returned false");
@@ -173,10 +172,11 @@ public final class SelfTest {
         long peerId = 0x1234abcdL;
         for (char role : new char[]{'A', 'B'}) {
             long expectedPeerId = role == 'B' ? peerId : 0L;
-            String code = Codec.buildCode(role, room, token, candidates, expectedPeerId);
+            String code = Codec.buildCode(role, room, token, candidates, expectedPeerId, "Steve");
             Codec.PeerCode parsed = Codec.parseCode(code);
             if (parsed == null) throw new AssertionError("code parse failed: " + code);
             if (parsed.role() != role) throw new AssertionError("role mismatch");
+            if (!parsed.name().equals("Steve")) throw new AssertionError("name mismatch: " + parsed.name());
             if (parsed.peerId() != expectedPeerId) throw new AssertionError("peer id mismatch");
             if (!parsed.room().equals(room)) throw new AssertionError("room mismatch");
             if (!MessageDigest.isEqual(parsed.token(), token)) throw new AssertionError("token mismatch");
@@ -187,7 +187,24 @@ public final class SelfTest {
                 }
             }
         }
+
+        String hostile = Codec.buildCode('B', room, token, candidates, peerId, "\u00a7cEvil|1.2.3.4:5\n name_too_long");
+        String cleaned = Codec.parseCode(hostile).name();
+        if (!cleaned.equals("cEvil12345name_t")) throw new AssertionError("name not cleaned: " + cleaned);
+
+        String unnamed = Codec.buildCode('B', room, token, candidates, peerId, null);
+        if (!Codec.parseCode(unnamed).name().isEmpty()) throw new AssertionError("expected empty name");
         System.out.println("[selftest] offer/reply code encoding OK");
+    }
+
+    private static void testRedaction() throws IOException {
+        for (String hidden : new String[]{"8.8.8.8", "100.64.1.2", "2001:db8::1", "fd00::1"}) {
+            String out = Codec.redact(new InetSocketAddress(InetAddress.getByName(hidden), 4000));
+            if (!out.matches("<IPv[46]>:4000")) throw new AssertionError(hidden + " logged as " + out);
+        }
+        String lan = Codec.redact(new InetSocketAddress("192.168.1.50", 4000));
+        if (!lan.equals("192.168.1.50:4000")) throw new AssertionError("LAN address logged as " + lan);
+        System.out.println("[selftest] log redaction OK");
     }
 
     private static void testEcho(int localPort, int size) throws Exception {

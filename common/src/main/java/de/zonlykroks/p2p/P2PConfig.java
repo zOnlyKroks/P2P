@@ -10,15 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 
-/**
- * Persistent mod settings stored in {@code config/p2p.properties}:
- * <ul>
- *     <li>{@code maxPlayers}: player cap of the integrated LAN server (overrides vanilla's hard-coded 8)</li>
- *     <li>{@code natPcp}: ask the router for a port forward via PCP / NAT-PMP</li>
- *     <li>{@code natUpnp}: ask the router for a port forward via UPnP</li>
- *     <li>{@code natPublicServices}: fall back to public STUN / "what is my IP" services</li>
- * </ul>
- */
+/** Stored in config/p2p.properties. */
 public final class P2PConfig {
 
     public static final int MIN_MAX_PLAYERS = 2;
@@ -117,7 +109,6 @@ public final class P2PConfig {
         }
     }
 
-    /** Updates the public address discovery switches and saves. */
     public static void setNat(boolean pcp, boolean upnp, boolean publicServices) {
         synchronized (LOCK) {
             ensureLoaded();
@@ -128,7 +119,6 @@ public final class P2PConfig {
         }
     }
 
-    /** Discovery options for the next host / guest session. */
     public static NatDiscovery.Options natOptions() {
         synchronized (LOCK) {
             ensureLoaded();

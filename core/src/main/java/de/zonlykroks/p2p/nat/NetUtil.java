@@ -20,7 +20,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Small IPv4 / routing helpers used by the NAT discovery clients. Pure JDK. */
 final class NetUtil {
 
     private static final Pattern WINDOWS_DEFAULT_ROUTE =

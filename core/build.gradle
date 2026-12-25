@@ -11,11 +11,9 @@ java {
     withSourcesJar()
 }
 
-// Intentionally zero external dependencies: the whole P2P stack (incl. PCP/NAT-PMP/UPnP/STUN) is pure JDK.
-
 tasks.register('selfTest', JavaExec) {
     group = 'verification'
-    description = 'Runs the dependency-free end-to-end self test (offer/reply codes + UDP hole punching + proxy).'
+    description = 'Runs a host and guests against each other on this machine.'
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'de.zonlykroks.p2p.tools.SelfTest'
     systemProperty 'p2p.debug', System.getProperty('p2p.debug') ?: 'false'

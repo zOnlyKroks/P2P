@@ -35,9 +35,9 @@ public abstract class TitleScreenMixin extends Screen {
         y = Math.min(y, this.height - 32);
         int width = Math.min(200, this.width - 20);
 
-        this.addRenderableWidget(Button.builder(Component.literal("P2P Multiplayer"), b -> this.minecraft.setScreenAndShow(new P2PScreen(self)))
+        this.addRenderableWidget(Button.builder(Component.translatable("p2p.title"), b -> this.minecraft.setScreenAndShow(new P2PScreen(self)))
                 .bounds((this.width - width) / 2, y, width, 20)
-                .tooltip(Tooltip.create(Component.literal("Host your world or join a friend over a direct peer-to-peer tunnel")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.title.tooltip")))
                 .build());
     }
 }

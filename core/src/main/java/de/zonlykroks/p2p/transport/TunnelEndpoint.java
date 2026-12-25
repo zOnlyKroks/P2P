@@ -139,8 +139,6 @@ public final class TunnelEndpoint implements AutoCloseable {
         if (l != null) l.accept(message);
     }
 
-    // ------------------------------------------------------------------ connection management
-
     public Connection openInitiator(long connId, long guestId) {
         Connection c = new Connection(this, connId, guestId, true);
         Connection existing = connections.putIfAbsent(connId, c);
@@ -148,7 +146,6 @@ public final class TunnelEndpoint implements AutoCloseable {
         return c;
     }
 
-    /** Sends a direct HELLO probe for a pending initiator to one candidate address. */
     public void sendHelloProbe(Connection c, InetSocketAddress target) {
         byte[] pkt = buildControlPacket(c.connId, KIND_HELLO, c.guestId);
         sendDirect(pkt, target);
@@ -177,7 +174,6 @@ public final class TunnelEndpoint implements AutoCloseable {
         if (c.directRemote != null) sendDirect(pkt, c.directRemote);
     }
 
-    /** Aborts every active connection belonging to the given guest (used when the host removes a friend). */
     public void closeConnectionsForGuest(long guestId) {
         if (guestId == 0) return;
         for (Connection c : new ArrayList<>(connections.values())) {
@@ -187,7 +183,6 @@ public final class TunnelEndpoint implements AutoCloseable {
         }
     }
 
-    /** Number of currently open tunnel connections belonging to a guest (used for live online state). */
     public int openConnectionCount(long guestId) {
         if (guestId == 0) return 0;
         int count = 0;
@@ -258,13 +253,9 @@ public final class TunnelEndpoint implements AutoCloseable {
         selector.wakeup();
     }
 
-    // ------------------------------------------------------------------ send queue
-
     void flushSend(Connection c, long now) {
         c.flushSend(now);
     }
-
-    // ------------------------------------------------------------------ receive path
 
     private void loop() {
         ByteBuffer buf = ByteBuffer.allocate(4096);
@@ -475,8 +466,6 @@ public final class TunnelEndpoint implements AutoCloseable {
         c.onAck(ack, sack, window, now);
     }
 
-    // ------------------------------------------------------------------ lifecycle
-
     @Override
     public void close() {
         if (!running) return;
@@ -488,8 +477,6 @@ public final class TunnelEndpoint implements AutoCloseable {
             Thread.currentThread().interrupt();
         }
     }
-
-    // ------------------------------------------------------------------ byte helpers
 
     static void putInt(byte[] b, int off, int v) {
         b[off] = (byte) (v >>> 24);

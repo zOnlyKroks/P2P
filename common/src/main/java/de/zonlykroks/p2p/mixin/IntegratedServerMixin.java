@@ -14,7 +14,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(IntegratedServer.class)
 public abstract class IntegratedServerMixin {
 
-    //@Inject(method = "getMaxPlayers()I", at = @At("HEAD"), cancellable = true)
     @ModifyReturnValue(method = "getMaxPlayers", at = @At("RETURN"))
     private int p2p$overrideMaxPlayers(int original) {
         return P2PConfig.getMaxPlayers();

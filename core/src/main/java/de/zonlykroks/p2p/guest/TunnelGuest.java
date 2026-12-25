@@ -17,14 +17,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
-/**
- * Guest side of the serverless hole-punching tunnel.
- *
- * <p>Workflow: the guest parses the host's offer code, produces a reply code with its own candidates and
- * exposes a loopback TCP proxy. It keeps punching UDP probes toward the host candidates. Once the host
- * accepts the reply code and starts punching back, the {@code onHostReady} callback fires and the guest's
- * probe handshake completes; Minecraft then connects to the loopback proxy.</p>
- */
+/** Punches toward the host and exposes a loopback TCP proxy for Minecraft to connect to. */
 public final class TunnelGuest implements AutoCloseable {
 
     private final TunnelEndpoint endpoint;
@@ -34,13 +27,14 @@ public final class TunnelGuest implements AutoCloseable {
     private final List<InetSocketAddress> candidates;
     private final ServerSocket localServer;
     private final long guestId;
+    private final String name;
     private final Consumer<String> log;
     private volatile boolean running = true;
     private volatile boolean hostPunched;
     private volatile InetSocketAddress punchedFrom;
     private volatile Runnable onHostReady;
     private volatile Consumer<InetSocketAddress> onConnected;
-    private volatile Consumer<String> onConnectionFailed;
+    private volatile Runnable onConnectionFailed;
     private volatile Runnable onDisconnected;
     private final AtomicInteger openConnections = new AtomicInteger();
     private Thread punchThread;
@@ -49,7 +43,7 @@ public final class TunnelGuest implements AutoCloseable {
     private volatile NatDiscovery.Result publicAddress;
 
     private TunnelGuest(TunnelEndpoint endpoint, String room, byte[] token, List<InetSocketAddress> hostCandidates,
-                        List<InetSocketAddress> candidates, ServerSocket localServer, long guestId, Consumer<String> log) {
+                        List<InetSocketAddress> candidates, ServerSocket localServer, long guestId, String name, Consumer<String> log) {
         this.endpoint = endpoint;
         this.room = room;
         this.token = token;
@@ -57,6 +51,7 @@ public final class TunnelGuest implements AutoCloseable {
         this.candidates = candidates;
         this.localServer = localServer;
         this.guestId = guestId;
+        this.name = name;
         this.log = log;
     }
 
@@ -66,10 +61,10 @@ public final class TunnelGuest implements AutoCloseable {
 
     /**
      * Prepares a guest session from a parsed host offer. {@code publicIp} is optional and mirrors the host
-     * side (advertised as {@code publicIp:localPort} for port-preserving NATs).
+     * side (advertised as {@code publicIp:localPort} for port-preserving NATs). {@code name} is shown to the host.
      */
     public static TunnelGuest prepare(String room, byte[] token, List<InetSocketAddress> hostCandidates,
-                                      InetAddress publicIp, Consumer<String> log) throws IOException {
+                                      InetAddress publicIp, String name, Consumer<String> log) throws IOException {
         if (hostCandidates == null || hostCandidates.isEmpty()) {
             throw new IOException("offer contains no host addresses");
         }
@@ -82,20 +77,19 @@ public final class TunnelGuest implements AutoCloseable {
         ServerSocket localServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         long guestId = Codec.randomLong();
         if (guestId == 0) guestId = 1;
-        TunnelGuest guest = new TunnelGuest(endpoint, room, token, List.copyOf(hostCandidates), candidates, localServer, guestId, log);
+        TunnelGuest guest = new TunnelGuest(endpoint, room, token, List.copyOf(hostCandidates), candidates, localServer, guestId, name, log);
         endpoint.setPunchListener(guest::onPunchFromHost);
         endpoint.start();
         guest.acceptThread = Thread.startVirtualThread(guest::acceptLoop);
         guest.punchThread = Thread.startVirtualThread(guest::punchLoop);
         log.accept("[P2P] prepared reply for room " + Codec.formatRoomCode(room) + " - local proxy on 127.0.0.1:" + localServer.getLocalPort());
-        log.accept("[P2P] reply candidates: " + Codec.formatCandidates(candidates));
+        log.accept("[P2P] reply candidates: " + Codec.redact(candidates));
         return guest;
     }
 
-    /** Copy-paste code handed back to the host. Includes our stable guest id used for connection attribution. */
     public String replyCode() {
         synchronized (candidates) {
-            return Codec.buildCode('B', room, token, List.copyOf(candidates), guestId);
+            return Codec.buildCode('B', room, token, List.copyOf(candidates), guestId, name);
         }
     }
 
@@ -115,12 +109,11 @@ public final class TunnelGuest implements AutoCloseable {
                 publicAddress = result;
                 if (result.found()) Codec.addCandidate(candidates, result.external());
             }
-            if (result.found()) log.accept("[P2P] reply candidates: " + Codec.formatCandidates(candidates()));
+            if (result.found()) log.accept("[P2P] reply candidates: " + Codec.redact(candidates()));
             if (onDone != null) onDone.accept(result);
         });
     }
 
-    /** The loopback TCP port Minecraft should connect to. */
     public int localPort() {
         return localServer.getLocalPort();
     }
@@ -148,8 +141,8 @@ public final class TunnelGuest implements AutoCloseable {
         this.onConnected = listener;
     }
 
-    /** Called when a proxied connection could not be established; the argument is a short reason. */
-    public void setOnConnectionFailed(Consumer<String> listener) {
+    /** Called when a proxied connection could not reach the host. */
+    public void setOnConnectionFailed(Runnable listener) {
         this.onConnectionFailed = listener;
     }
 
@@ -169,7 +162,7 @@ public final class TunnelGuest implements AutoCloseable {
         }
         if (first) {
             assert from != null;
-            log.accept("[P2P] host started punching (" + Codec.formatAddress(from) + ")");
+            log.accept("[P2P] host started punching (" + Codec.redact(from) + ")");
             if (callback != null) {
                 Thread.startVirtualThread(callback);
             }
@@ -204,10 +197,10 @@ public final class TunnelGuest implements AutoCloseable {
         Connection conn = dial();
         if (conn == null) {
             log.accept("[P2P] hole punching failed: could not reach the host");
-            Consumer<String> listener = onConnectionFailed;
+            Runnable listener = onConnectionFailed;
             if (listener != null) {
                 try {
-                    listener.accept("could not reach the host (hole punching failed)");
+                    listener.run();
                 } catch (RuntimeException e) {
                     log.accept("[P2P] connection failure listener failed: " + e);
                 }
@@ -219,7 +212,7 @@ public final class TunnelGuest implements AutoCloseable {
             return;
         }
         InetSocketAddress remote = conn.directRemote();
-        log.accept("[P2P] hole punched to " + (remote != null ? Codec.formatAddress(remote) : "?"));
+        log.accept("[P2P] hole punched to " + Codec.redact(remote));
         if (openConnections.incrementAndGet() == 1) {
             Consumer<InetSocketAddress> listener = onConnected;
             if (listener != null) {

@@ -58,7 +58,6 @@ public final class NatDiscovery {
             return external != null;
         }
 
-        /** Short human-readable summary for UI/status lines. */
         public String summary() {
             if (!found()) return "no public address found";
             String addr = Codec.formatAddress(external);
@@ -78,7 +77,7 @@ public final class NatDiscovery {
         try {
             InetAddress direct = NetUtil.publicInterfaceAddress();
             if (direct != null) {
-                log.accept("[P2P] this machine has a public IPv4 (" + direct.getHostAddress() + "), no NAT traversal needed");
+                log.accept("[P2P] this machine has a public IPv4, no NAT traversal needed");
                 return new Result(Method.DIRECT, new InetSocketAddress(direct, port), null, false, false);
             }
 

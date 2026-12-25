@@ -3,13 +3,16 @@ package de.zonlykroks.p2p;
 import de.zonlykroks.p2p.guest.TunnelGuest;
 import de.zonlykroks.p2p.host.TunnelHost;
 import de.zonlykroks.p2p.nat.NatDiscovery;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.HttpUtil;
@@ -29,14 +32,21 @@ public final class P2PManager {
     private static volatile TunnelGuest guest;
     private static volatile String offerCode;
     private static volatile String replyCode;
-    private static volatile String hostStatus = "Not hosting - open a singleplayer world to LAN to share it";
-    private static volatile String guestStatus = "";
+    private static volatile Component hostStatus = Component.translatable("p2p.host.status.idle");
+    private static volatile Status guestStatus;
     private static int lastLanPort = -1;
     private static String hostPublicIpText = "";
     private static volatile NatState hostNatState = NatState.NONE;
 
-    /** Progress of the host's public address discovery, for UI colouring. */
     public enum NatState { SEARCHING, FOUND, NONE }
+
+    public enum StatusKind { INFO, OK, ERROR }
+
+    public record Status(Component text, StatusKind kind) {
+        static Status of(StatusKind kind, String key, Object... args) {
+            return new Status(Component.translatable(key, args), kind);
+        }
+    }
 
     private P2PManager() {
     }
@@ -49,11 +59,12 @@ public final class P2PManager {
         return replyCode;
     }
 
-    public static String hostStatus() {
+    public static Component hostStatus() {
         return hostStatus;
     }
 
-    public static String guestStatus() {
+    /** Null when there is no guest session. */
+    public static Status guestStatus() {
         return guestStatus;
     }
 
@@ -87,8 +98,6 @@ public final class P2PManager {
     public static void setMaxPlayers(int value) {
         P2PConfig.setMaxPlayers(value);
     }
-
-    // ------------------------------------------------------------------ in-world LAN control
 
     private static IntegratedServer integratedServer() {
         Minecraft minecraft = Minecraft.getInstance();
@@ -151,7 +160,7 @@ public final class P2PManager {
         try {
             ServerPlayer target = server.getPlayerList().getPlayerByName(name);
             if (target == null) return false;
-            server.execute(() -> target.connection.disconnect(Component.literal("Kicked by host")));
+            server.execute(() -> target.connection.disconnect(Component.translatableWithFallback("p2p.kicked", "Kicked by host")));
             return true;
         } catch (RuntimeException e) {
             Constants.LOG.warn("[P2P] could not kick {}: {}", name, e.getMessage());
@@ -176,15 +185,15 @@ public final class P2PManager {
             host = started;
             offerCode = started.offerCode();
             hostNatState = NatState.SEARCHING;
-            hostStatus = "Room " + Codec.formatRoomCode(room) + " - finding public address...";
+            hostStatus = Component.translatable("p2p.host.status.searching", Codec.formatRoomCode(room));
             started.discoverPublicAddress(P2PConfig.natOptions(), result -> onHostDiscovery(started, result));
         } catch (Exception e) {
             host = null;
             offerCode = null;
             hostNatState = NatState.NONE;
-            hostStatus = "Failed to share world: " + e.getMessage();
+            hostStatus = Component.translatable("p2p.host.status.failed", String.valueOf(e.getMessage()));
             Constants.LOG.error("[P2P] failed to start hosting", e);
-            sendChat("[P2P] Failed to share world over P2P: " + e.getMessage());
+            sendChat(hostStatus);
         }
     }
 
@@ -195,13 +204,30 @@ public final class P2PManager {
             code = started.offerCode();
             offerCode = code;
             hostNatState = result.found() ? NatState.FOUND : NatState.NONE;
-            hostStatus = "Room " + Codec.formatRoomCode(started.room()) + " - " + result.summary();
+            hostStatus = Component.translatable("p2p.host.status.room", Codec.formatRoomCode(started.room()), describe(result));
         }
-        sendChat("[P2P] World shared! Offer code: " + code);
+        // Chat ends up in latest.log, so the code must only be in the click event, never in the text.
+        Component copy = Component.translatable("p2p.chat.copy_offer").withStyle(style -> style
+                .withColor(ChatFormatting.GREEN)
+                .withClickEvent(new ClickEvent.CopyToClipboard(code))
+                .withHoverEvent(new HoverEvent.ShowText(Component.translatable("p2p.host.offer.copy.tooltip"))));
+        sendChat(Component.translatable("p2p.chat.shared", copy));
         if (result.symmetric()) {
-            sendChat("[P2P] Your router uses strict (symmetric) NAT; friends outside your network may not be able to connect.");
+            sendChat(Component.translatable("p2p.chat.strict_nat"));
         }
-        Constants.LOG.info("[P2P] offer code: {}", code);
+        Constants.LOG.info("[P2P] offer code ready for room {}", Codec.formatRoomCode(started.room()));
+    }
+
+    private static Component describe(NatDiscovery.Result result) {
+        if (!result.found()) return Component.translatable("p2p.nat.none");
+        String address = Codec.formatAddress(result.external());
+        return switch (result.method()) {
+            case DIRECT -> Component.translatable("p2p.nat.direct", address);
+            case PCP, NAT_PMP, UPNP -> Component.translatable("p2p.nat.forward", address, result.method().label());
+            case STUN -> Component.translatable(result.symmetric() ? "p2p.nat.stun_strict" : "p2p.nat.stun", address);
+            case HTTP -> Component.translatable("p2p.nat.web", address);
+            case NONE -> Component.literal(address);
+        };
     }
 
     public static boolean updateHostPublicIp(String raw) {
@@ -218,68 +244,83 @@ public final class P2PManager {
         }
     }
 
-    public static String acceptGuestReply(String rawReplyCode) {
+    /** Returns null on success, otherwise the error to show. */
+    public static Component acceptGuestReply(String rawReplyCode) {
+        TunnelHost.ReplyError error;
         synchronized (LOCK) {
-            if (host == null) return "Not hosting.";
-            return host.addGuestReply(rawReplyCode);
+            if (host == null) return Component.translatable("p2p.host.reply.not_hosting");
+            error = host.addGuestReply(rawReplyCode);
         }
+        return switch (error) {
+            case null -> null;
+            case INVALID -> Component.translatable("p2p.host.reply.invalid");
+            case WRONG_ROOM -> Component.translatable("p2p.host.reply.wrong_room");
+            case WRONG_SESSION -> Component.translatable("p2p.host.reply.wrong_session");
+            case DUPLICATE -> Component.translatable("p2p.host.reply.duplicate");
+        };
     }
 
     public static boolean isPreparingReply() {
         return guest != null && replyCode == null;
     }
 
-    public static boolean createReply(String rawOfferCode, String publicIpText, Screen parent, Consumer<String> statusSink) {
+    public static boolean createReply(String rawOfferCode, String publicIpText, Screen parent, Consumer<Status> statusSink) {
         Codec.PeerCode offer = Codec.parseCode(rawOfferCode);
         if (offer == null || offer.role() != 'A') {
-            statusSink.accept("Invalid offer code (expected a P2PA-... code from the host).");
+            statusSink.accept(Status.of(StatusKind.ERROR, "p2p.join.invalid_offer"));
             return false;
         }
         InetAddress publicIp = null;
         if (publicIpText != null && !publicIpText.isBlank()) {
             publicIp = Codec.parseIp(publicIpText);
             if (publicIp == null) {
-                statusSink.accept("Invalid public IP address.");
+                statusSink.accept(Status.of(StatusKind.ERROR, "p2p.join.invalid_ip"));
                 return false;
             }
         }
         disconnectGuest();
         try {
             final Screen connectParent = parent;
-            final Consumer<String> sink = statusSink;
+            final Consumer<Status> sink = statusSink;
+            final String name = Minecraft.getInstance().getUser().getName();
             final String room = offer.room();
-            TunnelGuest prepared = TunnelGuest.prepare(room, offer.token(), offer.candidates(), publicIp, Constants.LOG::info);
+            TunnelGuest prepared = TunnelGuest.prepare(room, offer.token(), offer.candidates(), publicIp, name, Constants.LOG::info);
             synchronized (LOCK) {
                 guest = prepared;
                 replyCode = null;
-                guestStatus = "Finding your public address...";
+                guestStatus = Status.of(StatusKind.INFO, "p2p.join.status.searching");
             }
             prepared.discoverPublicAddress(P2PConfig.natOptions(), result -> {
                 synchronized (LOCK) {
                     if (guest != prepared) return;
                     replyCode = prepared.replyCode();
-                    guestStatus = "Waiting for the host to accept your reply code...";
+                    guestStatus = Status.of(StatusKind.INFO, "p2p.join.status.waiting");
                 }
-                sink.accept("Reply code ready - public address: " + result.summary() + ".");
+                sink.accept(Status.of(StatusKind.OK, "p2p.join.status.ready", describe(result)));
             });
             prepared.setOnHostReady(() -> onHostReady(prepared, room, connectParent, sink));
             prepared.setOnConnected(remote -> onGuestConnected(prepared, remote, sink));
-            prepared.setOnConnectionFailed(reason -> onGuestConnectionFailed(prepared, reason, sink));
-            prepared.setOnDisconnected(() -> onGuestDisconnected(prepared, sink));
+            prepared.setOnConnectionFailed(() -> updateGuest(prepared, sink, Status.of(StatusKind.ERROR, "p2p.join.status.failed")));
+            prepared.setOnDisconnected(() -> updateGuest(prepared, sink, Status.of(StatusKind.ERROR, "p2p.join.status.disconnected")));
             return true;
         } catch (Exception e) {
             Constants.LOG.error("[P2P] could not prepare reply", e);
-            statusSink.accept("Failed: " + e.getMessage());
+            statusSink.accept(Status.of(StatusKind.ERROR, "p2p.join.error", String.valueOf(e.getMessage())));
             return false;
         }
     }
 
-    private static void onHostReady(TunnelGuest prepared, String room, Screen parent, Consumer<String> sink) {
+    private static boolean updateGuest(TunnelGuest prepared, Consumer<Status> sink, Status status) {
         synchronized (LOCK) {
-            if (guest != prepared) return;
-            guestStatus = "Host accepted - connecting, waiting for the tunnel handshake...";
+            if (guest != prepared) return false;
+            guestStatus = status;
         }
-        sink.accept("Host accepted, connecting to the world...");
+        sink.accept(status);
+        return true;
+    }
+
+    private static void onHostReady(TunnelGuest prepared, String room, Screen parent, Consumer<Status> sink) {
+        if (!updateGuest(prepared, sink, Status.of(StatusKind.OK, "p2p.join.status.accepted"))) return;
         Minecraft minecraft = Minecraft.getInstance();
         minecraft.execute(() -> {
             String address = "127.0.0.1:" + prepared.localPort();
@@ -288,31 +329,12 @@ public final class P2PManager {
         });
     }
 
-    private static void onGuestConnected(TunnelGuest prepared, InetSocketAddress remote, Consumer<String> sink) {
-        synchronized (LOCK) {
-            if (guest != prepared) return;
-            guestStatus = "Connected to the host" + (remote != null ? " (" + Codec.formatAddress(remote) + ")." : ".");
-        }
-        sink.accept("Connected to the host via P2P" + (remote != null ? " (" + Codec.formatAddress(remote) + ")." : "."));
+    private static void onGuestConnected(TunnelGuest prepared, InetSocketAddress remote, Consumer<Status> sink) {
+        updateGuest(prepared, sink, remote == null
+                ? Status.of(StatusKind.OK, "p2p.join.status.connected")
+                : Status.of(StatusKind.OK, "p2p.join.status.connected_to", Codec.formatAddress(remote)));
     }
 
-    private static void onGuestConnectionFailed(TunnelGuest prepared, String reason, Consumer<String> sink) {
-        synchronized (LOCK) {
-            if (guest != prepared) return;
-            guestStatus = "Connection failed - " + reason + ".";
-        }
-        sink.accept("Connection failed: " + reason + ".");
-    }
-
-    private static void onGuestDisconnected(TunnelGuest prepared, Consumer<String> sink) {
-        synchronized (LOCK) {
-            if (guest != prepared) return;
-            guestStatus = "Disconnected from the host.";
-        }
-        sink.accept("Disconnected from the host.");
-    }
-
-    /** Called when the integrated server unpublishes itself. */
     public static void onUnpublished() {
         synchronized (LOCK) {
             lastLanPort = -1;
@@ -325,7 +347,7 @@ public final class P2PManager {
         TunnelHost current = host;
         host = null;
         offerCode = null;
-        hostStatus = "Not hosting - open a singleplayer world to LAN to share it";
+        hostStatus = Component.translatable("p2p.host.status.idle");
         hostNatState = NatState.NONE;
         if (current != null) {
             try {
@@ -333,7 +355,7 @@ public final class P2PManager {
             } catch (RuntimeException e) {
                 Constants.LOG.warn("[P2P] error while stopping host", e);
             }
-            if (notify) sendChat("[P2P] Stopped sharing the world.");
+            if (notify) sendChat(Component.translatable("p2p.chat.stopped"));
         }
     }
 
@@ -343,7 +365,7 @@ public final class P2PManager {
             current = guest;
             guest = null;
             replyCode = null;
-            guestStatus = "";
+            guestStatus = null;
         }
         if (current != null) {
             try {
@@ -354,11 +376,11 @@ public final class P2PManager {
         }
     }
 
-    private static void sendChat(String message) {
+    private static void sendChat(Component message) {
         Minecraft minecraft = Minecraft.getInstance();
         minecraft.execute(() -> {
             if (minecraft.player != null) {
-                minecraft.player.sendSystemMessage(Component.literal(message));
+                minecraft.player.sendSystemMessage(Component.literal("[P2P] ").append(message));
             }
         });
     }

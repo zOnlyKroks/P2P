@@ -5,9 +5,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 
-/**
- * Bridges a TCP socket and a reliable tunnel {@link Connection} by pumping bytes in both directions.
- */
 public final class StreamPump {
 
     private StreamPump() {

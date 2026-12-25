@@ -15,10 +15,7 @@ import java.util.Arrays;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
-/**
- * Port Control Protocol (RFC 6887) client with NAT-PMP (RFC 6886) fallback. Both talk only to the local router
- * on UDP 5351. A successful MAP request returns the router's public address and a forwarded external port.
- */
+/** PCP (RFC 6887) with NAT-PMP (RFC 6886) fallback. */
 final class PcpClient {
 
     static final int PORT = 5351;
@@ -61,8 +58,6 @@ final class PcpClient {
         }
     }
 
-    // ------------------------------------------------------------------ PCP
-
     private static byte[] pcpMapRequest(InetAddress local, byte[] nonce, int internalPort, int suggestedPort,
                                         InetAddress suggestedIp, int lifetime) {
         ByteBuffer b = ByteBuffer.allocate(60);
@@ -94,7 +89,7 @@ final class PcpClient {
             throw new IOException("router's external address " + map.external.getAddress().getHostAddress()
                     + " is not public (double NAT / CGNAT)");
         }
-        log.accept("[P2P] PCP mapped UDP " + internalPort + " -> " + Codec.formatAddress(map.external)
+        log.accept("[P2P] PCP mapped UDP " + internalPort + " -> " + Codec.redact(map.external)
                 + " for " + map.lifetime + "s via " + gateway.getHostAddress());
         PcpMapping mapping = new PcpMapping(gateway, local, nonce, internalPort, map.external, log);
         mapping.activate(map.lifetime);
@@ -171,8 +166,6 @@ final class PcpClient {
         };
     }
 
-    // ------------------------------------------------------------------ NAT-PMP
-
     private static PortMapping mapNatPmp(InetAddress gateway, int internalPort, Consumer<String> log) throws IOException {
         byte[] addrResp = exchange(gateway, new byte[]{0, 0}, NATPMP_TIMEOUTS_MS,
                 d -> d.length >= 12 && d[0] == 0 && (d[1] & 0xFF) == 128);
@@ -184,7 +177,7 @@ final class PcpClient {
         }
         NatPmpMap map = natPmpMap(gateway, internalPort, internalPort, REQUESTED_LIFETIME);
         InetSocketAddress external = new InetSocketAddress(externalIp, map.externalPort);
-        log.accept("[P2P] NAT-PMP mapped UDP " + internalPort + " -> " + Codec.formatAddress(external)
+        log.accept("[P2P] NAT-PMP mapped UDP " + internalPort + " -> " + Codec.redact(external)
                 + " for " + map.lifetime + "s via " + gateway.getHostAddress());
         NatPmpMapping mapping = new NatPmpMapping(gateway, internalPort, external, log);
         mapping.activate(map.lifetime);
@@ -226,8 +219,6 @@ final class PcpClient {
             natPmpMap(gateway, internalPort, 0, 0);
         }
     }
-
-    // ------------------------------------------------------------------ transport
 
     /** Sends {@code request} to gateway:5351 with retransmits until a datagram accepted by {@code accept} arrives. */
     private static byte[] exchange(InetAddress gateway, byte[] request, int[] timeouts, Predicate<byte[]> accept) throws IOException {

@@ -21,11 +21,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
-/**
- * Last-resort public address discovery through public internet services: STUN binding requests sent from the
- * tunnel socket itself (so the answer is the real NAT mapping for that socket), then plain HTTPS "what is my IP"
- * services if UDP to STUN is blocked.
- */
+/** STUN, sent from the tunnel socket so the answer is its real mapping, then HTTPS "what is my IP". */
 final class PublicServices {
 
     private static final String[] STUN_SERVERS = {
@@ -46,8 +42,6 @@ final class PublicServices {
 
     record StunResult(InetSocketAddress mapped, String server, boolean symmetric) {
     }
-
-    // ------------------------------------------------------------------ STUN
 
     /** Asks up to two STUN servers for our tunnel socket's public mapping. Null if none answered. */
     static StunResult stun(TunnelEndpoint endpoint, Consumer<String> log) {
@@ -133,7 +127,7 @@ final class PublicServices {
             log.accept("[P2P] STUN: no answer (UDP to the internet may be blocked)");
             return null;
         }
-        log.accept("[P2P] STUN (" + firstName + ") sees us as " + Codec.formatAddress(first)
+        log.accept("[P2P] STUN (" + firstName + ") sees us as " + Codec.redact(first)
                 + (symmetric ? " - mapping differs per destination (symmetric NAT), hole punching may fail" : ""));
         return new StunResult(first, firstName, symmetric);
     }
@@ -193,8 +187,6 @@ final class PublicServices {
         return null;
     }
 
-    // ------------------------------------------------------------------ HTTPS
-
     /** Public IPv4 from a "what is my IP" web service, or null. Says nothing about the UDP port mapping. */
     static InetAddress httpPublicIp(Consumer<String> log) {
         for (String service : HTTP_SERVICES) {
@@ -212,7 +204,7 @@ final class PublicServices {
                 }
                 InetAddress ip = Codec.parseIp(text);
                 if (NetUtil.isPublicIpv4(ip)) {
-                    log.accept("[P2P] " + URI.create(service).getHost() + " reports public IP " + ip.getHostAddress());
+                    log.accept("[P2P] " + URI.create(service).getHost() + " reported our public IP");
                     return ip;
                 }
             } catch (IOException | RuntimeException e) {

@@ -42,7 +42,7 @@ public abstract class PortMapping implements AutoCloseable {
 
     protected void updateExternal(InetSocketAddress address) {
         if (address != null && !Codec.sameAddress(address, external)) {
-            log.accept("[P2P] " + method.label() + " mapping moved to " + Codec.formatAddress(address));
+            log.accept("[P2P] " + method.label() + " mapping moved to " + Codec.redact(address));
             external = address;
         }
     }
@@ -50,10 +50,8 @@ public abstract class PortMapping implements AutoCloseable {
     /** Refreshes the lease; returns the granted lifetime in seconds (0 = permanent). */
     protected abstract long renew() throws IOException;
 
-    /** Removes the forward from the router. */
     protected abstract void delete() throws IOException;
 
-    /** Registers for cleanup and starts the renewal loop for the given lease. */
     final void activate(long lifetimeSeconds) {
         ACTIVE.add(this);
         installHook();
@@ -100,7 +98,7 @@ public abstract class PortMapping implements AutoCloseable {
         if (!ACTIVE.remove(this)) return;
         try {
             delete();
-            log.accept("[P2P] removed " + method.label() + " port mapping " + Codec.formatAddress(external));
+            log.accept("[P2P] removed " + method.label() + " port mapping " + Codec.redact(external));
         } catch (IOException | RuntimeException e) {
             log.accept("[P2P] could not remove " + method.label() + " port mapping: " + e.getMessage());
         }

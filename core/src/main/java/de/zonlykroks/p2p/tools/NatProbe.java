@@ -7,10 +7,7 @@ import de.zonlykroks.p2p.transport.TunnelEndpoint;
 import java.util.Locale;
 import java.util.Set;
 
-/**
- * Runs public address discovery once on this machine and prints what was found, then removes any router port
- * forward it created. Usage: {@code ./gradlew :core:natProbe [-Pmethods=pcp,upnp,public]}.
- */
+/** Usage: {@code ./gradlew :core:natProbe [-Pmethods=pcp,upnp,public]} */
 public final class NatProbe {
 
     private NatProbe() {

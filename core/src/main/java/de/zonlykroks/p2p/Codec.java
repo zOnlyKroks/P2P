@@ -15,15 +15,13 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.Collectors;
 
-/**
- * Small dependency-free helpers shared by the P2P core: room codes, tokens, hex, candidate lists and
- * the manual out-of-band offer/reply codes used to exchange hole-punching endpoints without any server.
- */
 public final class Codec {
 
     public static final int TOKEN_BYTES = 16;
     public static final int ROOM_CODE_LENGTH = 6;
+    public static final int MAX_NAME_LENGTH = 16;
 
     private static final String ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -32,7 +30,6 @@ public final class Codec {
     private Codec() {
     }
 
-    /** Creates a 6 character room code without ambiguous characters (no 0/O/1/I). */
     public static String newRoomCode() {
         StringBuilder sb = new StringBuilder(ROOM_CODE_LENGTH);
         for (int i = 0; i < ROOM_CODE_LENGTH; i++) {
@@ -41,7 +38,6 @@ public final class Codec {
         return sb.toString();
     }
 
-    /** Normalizes user input like "abc-def" or " abc def " to the canonical 6 character form. */
     public static String normalizeRoomCode(String input) {
         if (input == null) return "";
         return input.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "");
@@ -55,7 +51,6 @@ public final class Codec {
         return true;
     }
 
-    /** Formats a room code for display, e.g. ABC-DEF. */
     public static String formatRoomCode(String code) {
         if (code == null || code.length() != ROOM_CODE_LENGTH) return String.valueOf(code);
         return code.substring(0, 3) + "-" + code.substring(3);
@@ -67,7 +62,6 @@ public final class Codec {
         return token;
     }
 
-    /** Tokens are encoded as hex so they can be embedded into copy-pasteable invite codes. */
     public static String hex(byte[] bytes) {
         char[] out = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {
@@ -96,21 +90,20 @@ public final class Codec {
         return RANDOM.nextLong();
     }
 
-    // ------------------------------------------------------------------ manual offer/reply codes
-
-    /**
-     * Builds a copy-paste code carrying our candidate endpoints and room token.
-     * Role 'A' is the host's offer, role 'B' is a guest's reply. Format:
-     * {@code P2P<A|B>-<room>-<tokenHex>-<base64url(candidates)>}.
-     */
     public static String buildCode(char role, String room, byte[] token, List<InetSocketAddress> candidates) {
-        return buildCode(role, room, token, candidates, 0L);
+        return buildCode(role, room, token, candidates, 0L, "");
     }
 
-    public static String buildCode(char role, String room, byte[] token, List<InetSocketAddress> candidates, long peerId) {
+    /**
+     * Format: {@code P2P<A|B>-<room>-<tokenHex>-<base64url(peerId|candidates[,|name])>}, A = host offer, B = guest reply.
+     * The comma before the name lets versions without names skip it as an unparseable candidate.
+     */
+    public static String buildCode(char role, String room, byte[] token, List<InetSocketAddress> candidates, long peerId, String name) {
         char r = Character.toUpperCase(role);
         if (r != 'A' && r != 'B') throw new IllegalArgumentException("role must be A or B");
         String csv = formatCandidates(candidates);
+        String cleanName = cleanName(name);
+        if (!cleanName.isEmpty()) csv += ",|" + cleanName;
         String peerHex = String.format("%016x", peerId);
         String payload = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString((peerHex + "|" + csv).getBytes(StandardCharsets.UTF_8));
@@ -140,6 +133,7 @@ public final class Codec {
             String decoded = new String(Base64.getUrlDecoder().decode(parts[2].trim()), StandardCharsets.UTF_8);
             long peerId = 0L;
             String csv = decoded;
+            String name = "";
             int bar = decoded.indexOf('|');
             if (bar == 16) {
                 try {
@@ -149,18 +143,28 @@ public final class Codec {
                     return null;
                 }
             }
+            int nameBar = csv.indexOf('|');
+            if (nameBar >= 0) {
+                name = cleanName(csv.substring(nameBar + 1));
+                csv = csv.substring(0, nameBar);
+            }
             List<InetSocketAddress> candidates = parseCandidates(csv);
             if (candidates.isEmpty()) return null;
-            return new PeerCode(role, room, token, candidates, peerId);
+            return new PeerCode(role, room, token, candidates, peerId, name);
         } catch (IllegalArgumentException e) {
             return null;
         }
     }
 
-    public record PeerCode(char role, String room, byte[] token, List<InetSocketAddress> candidates, long peerId) {
+    public record PeerCode(char role, String room, byte[] token, List<InetSocketAddress> candidates, long peerId, String name) {
     }
 
-    // ------------------------------------------------------------------ addresses / candidates
+    /** Names come from the other player's code, so only keep what a Minecraft username can contain. */
+    private static String cleanName(String name) {
+        if (name == null) return "";
+        String clean = name.replaceAll("[^A-Za-z0-9_]", "");
+        return clean.length() > MAX_NAME_LENGTH ? clean.substring(0, MAX_NAME_LENGTH) : clean;
+    }
 
     /** Normalizes IPv4-mapped IPv6 addresses so a dual-stack socket matches plain IPv4 addresses. */
     public static InetAddress normalizeAddress(InetAddress address) {
@@ -185,7 +189,7 @@ public final class Codec {
         return address;
     }
 
-    /** Socket address equality that tolerates IPv4 vs IPv4-mapped IPv6 representations. */
+    /** Treats IPv4 and IPv4-mapped IPv6 addresses as equal. */
     public static boolean sameAddress(SocketAddress a, SocketAddress b) {
         if (a == null || b == null) return false;
         if (a.equals(b)) return true;
@@ -247,7 +251,6 @@ public final class Codec {
         return result;
     }
 
-    /** Adds a candidate at the front if no equivalent address is already present. */
     public static void addCandidate(List<InetSocketAddress> candidates, InetSocketAddress address) {
         if (address == null) return;
         for (InetSocketAddress existing : candidates) {
@@ -256,7 +259,6 @@ public final class Codec {
         candidates.addFirst(address);
     }
 
-    /** Formats "ip:port" or "[ipv6]:port". */
     public static String formatAddress(InetSocketAddress address) {
         InetAddress a = address.getAddress();
         String host = a != null ? a.getHostAddress() : address.getHostString();
@@ -264,6 +266,24 @@ public final class Codec {
             return "[" + host + "]:" + address.getPort();
         }
         return host + ":" + address.getPort();
+    }
+
+    /** Address for log output: anything that isn't local is hidden, since players post their logs publicly. */
+    public static String redact(InetAddress address) {
+        InetAddress a = normalizeAddress(address);
+        if (a == null) return "?";
+        if (a.isLoopbackAddress() || (a instanceof Inet4Address && (a.isSiteLocalAddress() || a.isLinkLocalAddress()))) {
+            return a.getHostAddress();
+        }
+        return a instanceof Inet4Address ? "<IPv4>" : "<IPv6>";
+    }
+
+    public static String redact(InetSocketAddress address) {
+        return address == null ? "?" : redact(address.getAddress()) + ":" + address.getPort();
+    }
+
+    public static String redact(List<InetSocketAddress> addresses) {
+        return addresses.stream().map(Codec::redact).collect(Collectors.joining(", "));
     }
 
     public static InetSocketAddress parseAddress(String s) {
@@ -288,7 +308,7 @@ public final class Codec {
         }
     }
 
-    /** Parses a bare IP address (v4 or v6, no port). Returns null if invalid. */
+    /** Returns null if invalid. */
     public static InetAddress parseIp(String s) {
         if (s == null) return null;
         s = s.trim();

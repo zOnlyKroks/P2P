@@ -3,6 +3,7 @@ package de.zonlykroks.p2p.client;
 import de.zonlykroks.p2p.Codec;
 import de.zonlykroks.p2p.P2PConfig;
 import de.zonlykroks.p2p.P2PManager;
+import de.zonlykroks.p2p.P2PManager.StatusKind;
 import de.zonlykroks.p2p.host.TunnelHost;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -26,17 +27,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
-/**
- * Main P2P screen, available from the title screen and from the in-world pause menu.
- * Host tab can start/close LAN, show/copy the offer code, manage friends and the player cap, list connected
- * players/friends and kick them. Join tab handles the guest offer/reply flow.
- */
 public class P2PScreen extends Screen {
 
     private static final int TAB_HOST = 0;
     private static final int TAB_JOIN = 1;
 
-    // Layout
     private static final int HEADER_HEIGHT = 24;
     private static final int FOOTER_HEIGHT = 33;
     private static final int MAX_CONTENT_WIDTH = 320;
@@ -44,7 +39,6 @@ public class P2PScreen extends Screen {
     private static final int GAP = 4;
     private static final int CARD_PAD = 8;
 
-    // Palette
     private static final int COLOR_TITLE = 0xFFFFFFFF;
     private static final int COLOR_LABEL = 0xFFA8A8A8;
     private static final int COLOR_DIM = 0xFF707070;
@@ -63,16 +57,13 @@ public class P2PScreen extends Screen {
     private static final Identifier INWORLD_HEADER_SEPARATOR = Identifier.withDefaultNamespace("textures/gui/inworld_header_separator.png");
     private static final Identifier INWORLD_FOOTER_SEPARATOR = Identifier.withDefaultNamespace("textures/gui/inworld_footer_separator.png");
 
-    private enum StatusKind { INFO, OK, ERROR }
 
     private final Screen parent;
     private int tab;
 
     // Shared status line (can be written from network threads)
-    private volatile String status = "";
-    private volatile StatusKind statusKind = StatusKind.INFO;
+    private volatile P2PManager.Status status;
 
-    // Layout computed in init()
     private int left;
     private int contentWidth;
     private int footerTop;
@@ -81,24 +72,21 @@ public class P2PScreen extends Screen {
     private final List<Consumer<GuiGraphicsExtractor>> backgroundOps = new ArrayList<>();
     private final List<Consumer<GuiGraphicsExtractor>> foregroundOps = new ArrayList<>();
 
-    // Host tab state
     private int page;
     private long lastHostSig = -1;
     private EditBox offerDisplay;
     private EditBox hostPublicBox;
     private EditBox replyBox;
 
-    // Join tab state
     private long lastJoinSig = -1;
     private EditBox joinOfferBox;
     private EditBox guestPublicBox;
 
-    // Host list rows (rebuilt in init)
     private record ListRow(String name, String detail, int dotColor, boolean playerRow, String playerName, long guestId) {
     }
 
     public P2PScreen(Screen parent) {
-        super(Component.literal("P2P Multiplayer"));
+        super(Component.translatable("p2p.title"));
         this.parent = parent;
         this.tab = (P2PManager.isSingleplayerWorld() || P2PManager.isHosting()) ? TAB_HOST : TAB_JOIN;
     }
@@ -121,8 +109,6 @@ public class P2PScreen extends Screen {
         return sig;
     }
 
-    // ------------------------------------------------------------------ Layout
-
     @Override
     protected void init() {
         backgroundOps.clear();
@@ -139,16 +125,14 @@ public class P2PScreen extends Screen {
         footerTop = this.height - FOOTER_HEIGHT;
         statusY = footerTop - 14;
 
-        // Header: vanilla-style tabs
         int tabWidth = Math.min(140, (this.width - 24) / 2);
         int tabsX = (this.width - tabWidth * 2) / 2;
-        tabButtons.add(addRenderableWidget(new TabButton(tabsX, 0, tabWidth, HEADER_HEIGHT, Component.literal("Host"), TAB_HOST)));
-        tabButtons.add(addRenderableWidget(new TabButton(tabsX + tabWidth, 0, tabWidth, HEADER_HEIGHT, Component.literal("Join"), TAB_JOIN)));
+        tabButtons.add(addRenderableWidget(new TabButton(tabsX, 0, tabWidth, HEADER_HEIGHT, Component.translatable("p2p.tab.host"), TAB_HOST)));
+        tabButtons.add(addRenderableWidget(new TabButton(tabsX + tabWidth, 0, tabWidth, HEADER_HEIGHT, Component.translatable("p2p.tab.join"), TAB_JOIN)));
 
-        // Footer
-        addRenderableWidget(Button.builder(Component.literal("Settings..."), b -> this.minecraft.setScreenAndShow(new P2PConfigScreen(this)))
+        addRenderableWidget(Button.builder(Component.translatable("p2p.settings"), b -> this.minecraft.setScreenAndShow(new P2PConfigScreen(this)))
                 .bounds(this.width / 2 - 100, footerTop + 7, 98, 20)
-                .tooltip(Tooltip.create(Component.literal("Public address discovery (PCP / NAT-PMP, UPnP, STUN) and player cap")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.settings.tooltip")))
                 .build());
         addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, b -> onClose())
                 .bounds(this.width / 2 + 2, footerTop + 7, 98, 20).build());
@@ -164,13 +148,12 @@ public class P2PScreen extends Screen {
         if (this.tab == newTab) return;
         this.tab = newTab;
         this.page = 0;
-        setStatus("", StatusKind.INFO);
+        this.status = null;
         rebuildWidgets();
     }
 
-    private void setStatus(String message, StatusKind kind) {
-        this.statusKind = kind;
-        this.status = message == null ? "" : message;
+    private void setStatus(StatusKind kind, String key, Object... args) {
+        this.status = new P2PManager.Status(Component.translatable(key, args), kind);
     }
 
     private int right() {
@@ -188,29 +171,29 @@ public class P2PScreen extends Screen {
         });
     }
 
-    private int addSectionTitle(int x, int y, String title) {
+    private int addSectionTitle(int x, int y, Component title) {
         foregroundOps.add(g -> {
             g.fill(x, y + 1, x + 2, y + 8, COLOR_ACCENT);
-            g.text(this.font, Component.literal(title), x + 6, y, COLOR_TITLE);
+            g.text(this.font, title, x + 6, y, COLOR_TITLE);
         });
         return 6 + this.font.width(title);
     }
 
-    private void addFieldLabel(int x, int y, String label, String hint) {
+    private void addFieldLabel(int x, int y, Component label, Component hint) {
         foregroundOps.add(g -> {
-            g.text(this.font, Component.literal(label), x, y, COLOR_LABEL);
-            if (hint != null && !hint.isEmpty()) {
-                g.text(this.font, Component.literal(hint), x + this.font.width(label) + 5, y, COLOR_DIM);
+            g.text(this.font, label, x, y, COLOR_LABEL);
+            if (hint != null) {
+                g.text(this.font, hint, x + this.font.width(label) + 5, y, COLOR_DIM);
             }
         });
     }
 
-    /** Heading + wrapped description, centered. Returns the y below it. */
-    private int addCenteredIntro(int y, String heading, String description) {
+    /** Returns the y below the text. */
+    private int addCenteredIntro(int y, Component heading, Component description) {
         final int headingY = y;
-        foregroundOps.add(g -> g.centeredText(this.font, Component.literal(heading), this.width / 2, headingY, COLOR_TITLE));
+        foregroundOps.add(g -> g.centeredText(this.font, heading, this.width / 2, headingY, COLOR_TITLE));
         y += 14;
-        List<FormattedCharSequence> lines = this.font.split(Component.literal(description), contentWidth);
+        List<FormattedCharSequence> lines = this.font.split(description, contentWidth);
         final int descY = y;
         foregroundOps.add(g -> {
             for (int i = 0; i < lines.size(); i++) {
@@ -223,14 +206,14 @@ public class P2PScreen extends Screen {
     private void addMaxPlayersControls(int x, int y, int width) {
         Button minus = Button.builder(Component.literal("-"), b -> adjustMaxPlayers(-1))
                 .bounds(x, y, 20, 20)
-                .tooltip(Tooltip.create(Component.literal("Lower the player cap")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.max_players.lower")))
                 .build();
         minus.active = P2PManager.maxPlayers() > P2PConfig.MIN_MAX_PLAYERS;
         addRenderableWidget(minus);
 
         Button plus = Button.builder(Component.literal("+"), b -> adjustMaxPlayers(+1))
                 .bounds(x + width - 20, y, 20, 20)
-                .tooltip(Tooltip.create(Component.literal("Raise the player cap")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.max_players.raise")))
                 .build();
         plus.active = P2PManager.maxPlayers() < P2PConfig.MAX_MAX_PLAYERS;
         addRenderableWidget(plus);
@@ -239,10 +222,8 @@ public class P2PScreen extends Screen {
         int innerX1 = x + width - 22;
         addInnerPanel(innerX0, y, innerX1, y + 20);
         foregroundOps.add(g -> g.centeredText(this.font,
-                Component.literal("Max players: " + P2PManager.maxPlayers()), (innerX0 + innerX1) / 2, y + 6, COLOR_TITLE));
+                Component.translatable("p2p.max_players", P2PManager.maxPlayers()), (innerX0 + innerX1) / 2, y + 6, COLOR_TITLE));
     }
-
-    // ------------------------------------------------------------------ Host tab
 
     private void initHostTab() {
         boolean inWorld = P2PManager.isSingleplayerWorld();
@@ -252,8 +233,7 @@ public class P2PScreen extends Screen {
         int y = HEADER_HEIGHT + 16;
 
         if (!inWorld) {
-            y = addCenteredIntro(y, "No world loaded",
-                    "Load a singleplayer world to host it for your friends. You can still join someone else's world from the Join tab.");
+            y = addCenteredIntro(y, Component.translatable("p2p.host.no_world"), Component.translatable("p2p.host.no_world.desc"));
             y += 14;
             int cardWidth = Math.min(260, contentWidth);
             int cardX = cx - cardWidth / 2;
@@ -263,7 +243,7 @@ public class P2PScreen extends Screen {
             int cardTop = y;
             int cardBottom = cardTop + 10 + 20 + 8 + 20 + 10;
             addCard(cardX, cardTop, cardX + cardWidth, cardBottom);
-            addRenderableWidget(Button.builder(Component.literal("Join a friend instead"), b -> switchTab(TAB_JOIN))
+            addRenderableWidget(Button.builder(Component.translatable("p2p.host.join_instead"), b -> switchTab(TAB_JOIN))
                     .bounds(cx - buttonWidth / 2, cardTop + 10, buttonWidth, 20).build());
             int mpWidth = Math.min(160, innerWidth);
             addMaxPlayersControls(cx - mpWidth / 2, cardTop + 38, mpWidth);
@@ -272,8 +252,7 @@ public class P2PScreen extends Screen {
         }
 
         if (!published || !hosting) {
-            y = addCenteredIntro(y, "LAN is closed",
-                    "Open your world to LAN to generate an offer code. Send it to a friend and paste their reply code back here.");
+            y = addCenteredIntro(y, Component.translatable("p2p.host.closed"), Component.translatable("p2p.host.closed.desc"));
             y += 14;
             int cardWidth = Math.min(260, contentWidth);
             int cardX = cx - cardWidth / 2;
@@ -282,9 +261,9 @@ public class P2PScreen extends Screen {
             int cardTop = y;
             int cardBottom = cardTop + 10 + 20 + 8 + 20 + 10;
             addCard(cardX, cardTop, cardX + cardWidth, cardBottom);
-            addRenderableWidget(Button.builder(Component.literal("Open to LAN"), b -> openLan())
+            addRenderableWidget(Button.builder(Component.translatable("p2p.host.open"), b -> openLan())
                     .bounds(cx - buttonWidth / 2, cardTop + 10, buttonWidth, 20)
-                    .tooltip(Tooltip.create(Component.literal("Publish your world and start P2P hosting")))
+                    .tooltip(Tooltip.create(Component.translatable("p2p.host.open.tooltip")))
                     .build());
             int mpWidth = Math.min(160, innerWidth);
             addMaxPlayersControls(cx - mpWidth / 2, cardTop + 38, mpWidth);
@@ -305,18 +284,15 @@ public class P2PScreen extends Screen {
         int buttonX = innerRight - buttonWidth;
         int y = HEADER_HEIGHT + 10;
 
-        // Invite card: header + 3 labelled field rows
         final int cardTop = y;
         final int cardHeight = 7 + 12 + 3 * (10 + 20) + 2 * 5 + 7;
         final int cardBottom = cardTop + cardHeight;
         addCard(left, cardTop, right(), cardBottom);
 
         final int headerY = cardTop + 7;
-        addSectionTitle(innerX, headerY, "Invite a friend");
-        final int headerTextEnd = innerX + 6 + this.font.width("Invite a friend");
+        final int headerTextEnd = innerX + addSectionTitle(innerX, headerY, Component.translatable("p2p.host.invite"));
         foregroundOps.add(g -> {
-            String hs = P2PManager.hostStatus();
-            if (hs == null || hs.isEmpty()) return;
+            String hs = P2PManager.hostStatus().getString();
             int max = innerRight - headerTextEnd - 12;
             String shown = ellipsize(this.font, hs, max);
             int color = switch (P2PManager.hostNatState()) {
@@ -340,60 +316,57 @@ public class P2PScreen extends Screen {
 
         int fieldY = cardTop + 20;
 
-        addFieldLabel(innerX, fieldY, "Offer code", "send this to your friend");
+        addFieldLabel(innerX, fieldY, Component.translatable("p2p.host.offer"), Component.translatable("p2p.host.offer.hint"));
         int offerY = fieldY + 10;
         String offer = P2PManager.offerCode() == null ? "" : P2PManager.offerCode();
-        offerDisplay = new EditBox(this.font, innerX, offerY, fieldWidth, 20, Component.literal("Offer code"));
+        offerDisplay = new EditBox(this.font, innerX, offerY, fieldWidth, 20, Component.translatable("p2p.host.offer"));
         offerDisplay.setMaxLength(2000);
         offerDisplay.setValue(offer);
         offerDisplay.setEditable(false);
         offerDisplay.setTextColorUneditable(COLOR_CODE);
         offerDisplay.moveCursorToStart(false);
-        offerDisplay.setTooltip(Tooltip.create(Component.literal("Your offer code. Send it to a friend; they answer with a reply code.")));
+        offerDisplay.setTooltip(Tooltip.create(Component.translatable("p2p.host.offer.tooltip")));
         addRenderableWidget(offerDisplay);
-        addRenderableWidget(Button.builder(Component.literal("Copy"), b -> copyOffer())
+        addRenderableWidget(Button.builder(Component.translatable("p2p.host.offer.copy"), b -> copyOffer())
                 .bounds(buttonX, offerY, buttonWidth, 20)
-                .tooltip(Tooltip.create(Component.literal("Copy the offer code to your clipboard")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.host.offer.copy.tooltip")))
                 .build());
 
         fieldY += 10 + 20 + 5;
-        addFieldLabel(innerX, fieldY, "Friend's reply code", "from your friend");
+        addFieldLabel(innerX, fieldY, Component.translatable("p2p.host.reply"), Component.translatable("p2p.host.reply.hint"));
         int replyY = fieldY + 10;
-        replyBox = new EditBox(this.font, innerX, replyY, fieldWidth, 20, Component.literal("Friend reply code"));
+        replyBox = new EditBox(this.font, innerX, replyY, fieldWidth, 20, Component.translatable("p2p.host.reply"));
         replyBox.setMaxLength(2000);
-        replyBox.setHint(Component.literal("Paste a friend's P2PB-... reply code"));
+        replyBox.setHint(Component.translatable("p2p.host.reply.placeholder"));
         addRenderableWidget(replyBox);
-        addRenderableWidget(Button.builder(Component.literal("Add friend"), b -> acceptReply())
+        addRenderableWidget(Button.builder(Component.translatable("p2p.host.reply.add"), b -> acceptReply())
                 .bounds(buttonX, replyY, buttonWidth, 20)
-                .tooltip(Tooltip.create(Component.literal("Accept the reply code and start connecting to your friend")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.host.reply.add.tooltip")))
                 .build());
 
         fieldY += 10 + 20 + 5;
-        addFieldLabel(innerX, fieldY, "Public IPv4", "(optional, auto-detected normally)");
+        addFieldLabel(innerX, fieldY, Component.translatable("p2p.host.public_ip"), Component.translatable("p2p.host.public_ip.hint"));
         int publicY = fieldY + 10;
-        hostPublicBox = new EditBox(this.font, innerX, publicY, fieldWidth, 20, Component.literal("Your public IPv4"));
+        hostPublicBox = new EditBox(this.font, innerX, publicY, fieldWidth, 20, Component.translatable("p2p.public_ip"));
         hostPublicBox.setMaxLength(64);
-        hostPublicBox.setHint(Component.literal("e.g. 203.0.113.7"));
+        hostPublicBox.setHint(Component.translatable("p2p.public_ip.example", "203.0.113.7"));
         hostPublicBox.setValue(P2PManager.hostPublicIpText());
-        hostPublicBox.setTooltip(Tooltip.create(Component.literal(
-                "Optional. Your public address is normally found automatically (see Settings). Enter one here to add it by hand (assumes your router keeps the port). Changing it creates a new offer code.")));
+        hostPublicBox.setTooltip(Tooltip.create(Component.translatable("p2p.host.public_ip.tooltip")));
         addRenderableWidget(hostPublicBox);
-        addRenderableWidget(Button.builder(Component.literal("Set"), b -> applyHostPublicIp())
+        addRenderableWidget(Button.builder(Component.translatable("p2p.host.public_ip.set"), b -> applyHostPublicIp())
                 .bounds(buttonX, publicY, buttonWidth, 20)
-                .tooltip(Tooltip.create(Component.literal("Use this public IPv4 in your offer code")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.host.public_ip.set.tooltip")))
                 .build());
 
         y = cardBottom + 10;
 
-        // Session controls
-        addRenderableWidget(Button.builder(Component.literal("Close LAN"), b -> closeLan())
+        addRenderableWidget(Button.builder(Component.translatable("p2p.host.close"), b -> closeLan())
                 .bounds(left, y, 92, 20)
-                .tooltip(Tooltip.create(Component.literal("Stop hosting. Connected friends are disconnected.")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.host.close.tooltip")))
                 .build());
         addMaxPlayersControls(right() - 150, y, 150);
         y += ROW_HEIGHT + 8;
 
-        // Section: people list
         List<ListRow> rows = buildRows();
         int listHeaderY = y;
         int panelTop = listHeaderY + 14;
@@ -404,9 +377,8 @@ public class P2PScreen extends Screen {
 
         int connected = 0;
         for (TunnelHost.GuestInfo g : P2PManager.hostGuests()) if (g.connected()) connected++;
-        final String header = "Connected";
-        int titleEnd = left + addSectionTitle(left, listHeaderY, header) + 10;
-        String counts = P2PManager.onlinePlayers().size() + " in game, " + connected + " tunnel" + (connected == 1 ? "" : "s");
+        int titleEnd = left + addSectionTitle(left, listHeaderY, Component.translatable("p2p.host.list")) + 10;
+        String counts = Component.translatable("p2p.host.list.counts", P2PManager.onlinePlayers().size(), connected).getString();
         int pagerWidth = pages > 1 ? 18 + 4 + 34 + 4 + 18 : 0;
         int countsMax = right() - pagerWidth - 6 - titleEnd;
         String shownCounts = ellipsize(this.font, counts, countsMax);
@@ -417,13 +389,13 @@ public class P2PScreen extends Screen {
             Button prev = Button.builder(Component.literal("<"), b -> {
                 page--;
                 rebuildWidgets();
-            }).bounds(pagerX, listHeaderY - 4, 18, 16).tooltip(Tooltip.create(Component.literal("Previous page"))).build();
+            }).bounds(pagerX, listHeaderY - 4, 18, 16).tooltip(Tooltip.create(Component.translatable("p2p.page.previous"))).build();
             prev.active = page > 0;
             addRenderableWidget(prev);
             Button next = Button.builder(Component.literal(">"), b -> {
                 page++;
                 rebuildWidgets();
-            }).bounds(right() - 18, listHeaderY - 4, 18, 16).tooltip(Tooltip.create(Component.literal("Next page"))).build();
+            }).bounds(right() - 18, listHeaderY - 4, 18, 16).tooltip(Tooltip.create(Component.translatable("p2p.page.next"))).build();
             next.active = page < pages - 1;
             addRenderableWidget(next);
             String pageText = (page + 1) + " / " + pages;
@@ -435,9 +407,9 @@ public class P2PScreen extends Screen {
         if (rows.isEmpty()) {
             int midY = (panelTop + panelBottom) / 2;
             foregroundOps.add(g -> {
-                g.centeredText(this.font, Component.literal("Nobody is connected yet"), this.width / 2, midY - 6, COLOR_LABEL);
+                g.centeredText(this.font, Component.translatable("p2p.host.list.empty"), this.width / 2, midY - 6, COLOR_LABEL);
                 if (panelBottom - panelTop >= 34) {
-                    g.centeredText(this.font, Component.literal("Paste a friend's reply code above to invite them."),
+                    g.centeredText(this.font, Component.translatable("p2p.host.list.empty.desc"),
                             this.width / 2, midY + 6, COLOR_DIM);
                 }
             });
@@ -453,11 +425,11 @@ public class P2PScreen extends Screen {
             int x1 = right() - 2;
             boolean alt = ((i - from) & 1) == 1;
             int actionWidth = 54;
-            Button action = Button.builder(Component.literal(row.playerRow() ? "Kick" : "Remove"), b -> actOnRow(row))
+            Button action = Button.builder(Component.translatable(row.playerRow() ? "p2p.host.list.kick" : "p2p.host.list.remove"), b -> actOnRow(row))
                     .bounds(x1 - actionWidth - 2, rowTop + 3, actionWidth, 16)
-                    .tooltip(Tooltip.create(Component.literal(row.playerRow()
-                            ? "Kick " + row.playerName() + " from the world"
-                            : "Remove this friend and close their tunnel")))
+                    .tooltip(Tooltip.create(row.playerRow()
+                            ? Component.translatable("p2p.host.list.kick.tooltip", row.playerName())
+                            : Component.translatable("p2p.host.list.remove.tooltip")))
                     .build();
             addRenderableWidget(action);
 
@@ -491,20 +463,23 @@ public class P2PScreen extends Screen {
     private static List<ListRow> buildRows() {
         List<ListRow> rows = new ArrayList<>();
         for (P2PManager.OnlinePlayer player : P2PManager.onlinePlayers()) {
-            rows.add(new ListRow(player.name(), "in game", COLOR_OK, true, player.name(), 0));
+            rows.add(new ListRow(player.name(), Component.translatable("p2p.host.list.in_game").getString(), COLOR_OK, true, player.name(), 0));
         }
         for (TunnelHost.GuestInfo guest : P2PManager.hostGuests()) {
-            String detail;
+            Component detail;
             int color;
             if (guest.connected()) {
                 String addr = guest.remote() != null ? Codec.formatAddress(guest.remote()) : "?";
-                detail = "tunnel up - " + addr;
+                detail = Component.translatable("p2p.host.list.tunnel_up", addr);
                 color = COLOR_OK;
             } else {
-                detail = "waiting for hole punch...";
+                detail = Component.translatable("p2p.host.list.waiting");
                 color = COLOR_WARN;
             }
-            rows.add(new ListRow("Friend " + guest.index(), detail, color, false, null, guest.id()));
+            String name = guest.name().isEmpty()
+                    ? Component.translatable("p2p.host.list.unnamed", guest.index()).getString()
+                    : guest.name();
+            rows.add(new ListRow(name, detail.getString(), color, false, null, guest.id()));
         }
         return rows;
     }
@@ -512,26 +487,24 @@ public class P2PScreen extends Screen {
     private void actOnRow(ListRow row) {
         if (row.playerRow()) {
             boolean ok = P2PManager.kickPlayer(row.playerName());
-            setStatus(ok ? "Kicked " + row.playerName() + "." : "Could not find player " + row.playerName() + ".",
-                    ok ? StatusKind.OK : StatusKind.ERROR);
+            setStatus(ok ? StatusKind.OK : StatusKind.ERROR,
+                    ok ? "p2p.host.kicked" : "p2p.host.kick_failed", row.playerName());
         } else {
             boolean ok = P2PManager.removeGuest(row.guestId());
-            setStatus(ok ? "Removed friend and closed their tunnel." : "Friend was already removed.",
-                    ok ? StatusKind.OK : StatusKind.INFO);
+            setStatus(ok ? StatusKind.OK : StatusKind.INFO, ok ? "p2p.host.removed" : "p2p.host.already_removed", row.name());
         }
         rebuildWidgets();
     }
 
     private void openLan() {
         boolean ok = P2PManager.openLan();
-        setStatus(ok ? "LAN opened. Share your offer code." : "Could not open LAN (port unavailable?).",
-                ok ? StatusKind.OK : StatusKind.ERROR);
+        setStatus(ok ? StatusKind.OK : StatusKind.ERROR, ok ? "p2p.host.opened" : "p2p.host.open_failed");
         rebuildWidgets();
     }
 
     private void closeLan() {
         boolean ok = P2PManager.closeLan();
-        setStatus(ok ? "LAN closed." : "LAN was already closed.", StatusKind.INFO);
+        setStatus(StatusKind.INFO, ok ? "p2p.host.closed_lan" : "p2p.host.already_closed");
         rebuildWidgets();
     }
 
@@ -543,39 +516,36 @@ public class P2PScreen extends Screen {
                 offerDisplay.setValue(code);
                 offerDisplay.moveCursorToStart(false);
             }
-            setStatus("Offer code copied to clipboard.", StatusKind.OK);
+            setStatus(StatusKind.OK, "p2p.host.offer.copied");
         }
     }
 
     private void adjustMaxPlayers(int delta) {
         P2PManager.setMaxPlayers(P2PManager.maxPlayers() + delta);
-        setStatus("Max players set to " + P2PManager.maxPlayers() + ".", StatusKind.INFO);
+        setStatus(StatusKind.INFO, "p2p.max_players.set", P2PManager.maxPlayers());
         rebuildWidgets();
     }
 
     private void applyHostPublicIp() {
         String raw = hostPublicBox == null ? "" : hostPublicBox.getValue();
         if (P2PManager.updateHostPublicIp(raw)) {
-            setStatus(raw.isBlank() ? "Cleared public IP, new offer code generated." : "Added public IP, new offer code generated.",
-                    StatusKind.OK);
+            setStatus(StatusKind.OK, raw.isBlank() ? "p2p.host.public_ip.cleared" : "p2p.host.public_ip.added");
             rebuildWidgets();
         } else {
-            setStatus("Invalid IPv4 address.", StatusKind.ERROR);
+            setStatus(StatusKind.ERROR, "p2p.join.invalid_ip");
         }
     }
 
     private void acceptReply() {
-        String error = P2PManager.acceptGuestReply(replyBox == null ? "" : replyBox.getValue());
+        Component error = P2PManager.acceptGuestReply(replyBox == null ? "" : replyBox.getValue());
         if (error == null) {
-            setStatus("Friend added! Punching UDP holes to them...", StatusKind.OK);
+            setStatus(StatusKind.OK, "p2p.host.reply.added");
             if (replyBox != null) replyBox.setValue("");
             rebuildWidgets();
         } else {
-            setStatus(error, StatusKind.ERROR);
+            this.status = new P2PManager.Status(error, StatusKind.ERROR);
         }
     }
-
-    // ------------------------------------------------------------------ Join tab
 
     private void initJoinTab() {
         String reply = P2PManager.replyCode();
@@ -593,8 +563,7 @@ public class P2PScreen extends Screen {
             return;
         }
 
-        y = addCenteredIntro(y, "Join a friend's world",
-                "Paste the host's offer code and create a reply code. Send the reply back to the host to connect.");
+        y = addCenteredIntro(y, Component.translatable("p2p.join.title"), Component.translatable("p2p.join.desc"));
         y += 14;
 
         final int cardTop = y;
@@ -611,31 +580,29 @@ public class P2PScreen extends Screen {
         int cardBottom = buttonY + 20 + pad;
         addCard(left, cardTop, right(), cardBottom);
 
-        addFieldLabel(innerX, label1Y, "Host offer code", null);
-        joinOfferBox = new EditBox(this.font, innerX, offerBoxY, innerWidth, 20, Component.literal("Host offer code"));
+        addFieldLabel(innerX, label1Y, Component.translatable("p2p.join.offer"), null);
+        joinOfferBox = new EditBox(this.font, innerX, offerBoxY, innerWidth, 20, Component.translatable("p2p.join.offer"));
         joinOfferBox.setMaxLength(2000);
-        joinOfferBox.setHint(Component.literal("Paste the host's P2PA-... offer code"));
+        joinOfferBox.setHint(Component.translatable("p2p.join.offer.placeholder"));
         addRenderableWidget(joinOfferBox);
 
-        addFieldLabel(innerX, label2Y, "Your public IPv4", "(optional)");
-        guestPublicBox = new EditBox(this.font, innerX, publicBoxY, innerWidth, 20, Component.literal("Your public IPv4"));
+        addFieldLabel(innerX, label2Y, Component.translatable("p2p.public_ip"), Component.translatable("p2p.public_ip.optional"));
+        guestPublicBox = new EditBox(this.font, innerX, publicBoxY, innerWidth, 20, Component.translatable("p2p.public_ip"));
         guestPublicBox.setMaxLength(64);
-        guestPublicBox.setHint(Component.literal("e.g. 203.0.113.7"));
-        guestPublicBox.setTooltip(Tooltip.create(Component.literal(
-                "Optional. Your public address is normally found automatically (see Settings). Enter one here to add it by hand (assumes your router keeps the port).")));
+        guestPublicBox.setHint(Component.translatable("p2p.public_ip.example", "203.0.113.7"));
+        guestPublicBox.setTooltip(Tooltip.create(Component.translatable("p2p.join.public_ip.tooltip")));
         addRenderableWidget(guestPublicBox);
 
-        addRenderableWidget(Button.builder(Component.literal("Create reply code"), b -> createReply())
+        addRenderableWidget(Button.builder(Component.translatable("p2p.join.create"), b -> createReply())
                 .bounds(cx - buttonWidth / 2, buttonY, buttonWidth, 20)
-                .tooltip(Tooltip.create(Component.literal("Find your public address and generate a code to send back to the host")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.join.create.tooltip")))
                 .build());
 
         setInitialFocus(joinOfferBox);
     }
 
     private void initPreparingLayout(int cx, int y) {
-        y = addCenteredIntro(y, "Creating your reply code",
-                "Looking for your public address (router port forward or STUN). This takes a few seconds.");
+        y = addCenteredIntro(y, Component.translatable("p2p.join.preparing"), Component.translatable("p2p.join.preparing.desc"));
         y += 14;
 
         int cardWidth = Math.min(260, contentWidth);
@@ -659,19 +626,18 @@ public class P2PScreen extends Screen {
             int pos = (int) (travel * (1.0F - Math.abs(2.0F * phase - 1.0F)));
             g.fill(barX + pos, barY, barX + pos + segment, barY + 4, COLOR_ACCENT);
             int dots = (int) ((System.currentTimeMillis() / 300) % 4);
-            g.centeredText(this.font, Component.literal("Please wait" + ".".repeat(dots)), cx, textY, COLOR_INFO);
+            g.centeredText(this.font, Component.translatable("p2p.join.please_wait").append(".".repeat(dots)), cx, textY, COLOR_INFO);
         });
 
         addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, b -> {
             P2PManager.disconnectGuest();
-            setStatus("Reply cancelled.", StatusKind.INFO);
+            setStatus(StatusKind.INFO, "p2p.join.cancelled");
             rebuildWidgets();
         }).bounds(cx - 60, buttonY, 120, 20).build());
     }
 
     private void initReplyLayout(int cx, int y, String reply) {
-        y = addCenteredIntro(y, "Your reply code",
-                "Send this code back to the host. You will connect automatically once they add it.");
+        y = addCenteredIntro(y, Component.translatable("p2p.join.reply"), Component.translatable("p2p.join.reply.desc"));
         y += 10;
 
         int pad = 8;
@@ -695,25 +661,25 @@ public class P2PScreen extends Screen {
         y = panelBottom + 8;
 
         int half = (contentWidth - GAP) / 2;
-        addRenderableWidget(Button.builder(Component.literal("Copy reply code"), b -> copyReply())
+        addRenderableWidget(Button.builder(Component.translatable("p2p.join.reply.copy"), b -> copyReply())
                 .bounds(left, y, half, 20)
-                .tooltip(Tooltip.create(Component.literal("Copy the reply code to your clipboard")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.join.reply.copy.tooltip")))
                 .build());
-        addRenderableWidget(Button.builder(Component.literal("Cancel"), b -> {
+        addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, b -> {
             P2PManager.disconnectGuest();
-            setStatus("Reply cancelled.", StatusKind.INFO);
+            setStatus(StatusKind.INFO, "p2p.join.cancelled");
             rebuildWidgets();
         }).bounds(right() - half, y, half, 20)
-                .tooltip(Tooltip.create(Component.literal("Cancel connecting and discard this reply code")))
+                .tooltip(Tooltip.create(Component.translatable("p2p.join.reply.cancel.tooltip")))
                 .build());
         y += 20 + 8;
 
         final int statusPanelY = y;
         foregroundOps.add(g -> {
-            String guest = P2PManager.guestStatus();
-            if (guest == null || guest.isEmpty()) return;
-            String shownStatus = ellipsize(this.font, guest, contentWidth - 34);
-            StatusKind kind = classify(guest);
+            P2PManager.Status guest = P2PManager.guestStatus();
+            if (guest == null) return;
+            String shownStatus = ellipsize(this.font, guest.text().getString(), contentWidth - 34);
+            StatusKind kind = guest.kind();
             int textColor = switch (kind) {
                 case OK -> COLOR_OK;
                 case ERROR -> COLOR_ERROR;
@@ -738,38 +704,24 @@ public class P2PScreen extends Screen {
         String code = P2PManager.replyCode();
         if (code != null) {
             this.minecraft.keyboardHandler.setClipboard(code);
-            setStatus("Reply code copied to clipboard.", StatusKind.OK);
+            setStatus(StatusKind.OK, "p2p.join.reply.copied");
         }
     }
 
     private void createReply() {
         boolean started = P2PManager.createReply(joinOfferBox == null ? "" : joinOfferBox.getValue(),
-                guestPublicBox == null ? "" : guestPublicBox.getValue(), this, msg -> setStatus(msg, classify(msg)));
+                guestPublicBox == null ? "" : guestPublicBox.getValue(), this, s -> this.status = s);
         if (started) {
-            setStatus("", StatusKind.INFO);
+            this.status = null;
             rebuildWidgets();
         }
     }
 
-    private static StatusKind classify(String msg) {
-        if (msg == null) return StatusKind.INFO;
-        String lower = msg.toLowerCase();
-        if (lower.startsWith("invalid") || lower.contains("failed") || lower.contains("could not")
-                || lower.contains("error") || lower.startsWith("disconnected")) {
-            return StatusKind.ERROR;
-        }
-        if (lower.contains("accepted") || lower.startsWith("reply code ready") || lower.startsWith("connected")) {
-            return StatusKind.OK;
-        }
-        return StatusKind.INFO;
-    }
 
     private static long computeJoinSignature() {
         String reply = P2PManager.replyCode();
         return (reply == null ? 0 : reply.hashCode()) * 31L + (P2PManager.isPreparingReply() ? 1 : 0);
     }
-
-    // ------------------------------------------------------------------ Rendering
 
     @Override
     public void tick() {
@@ -811,14 +763,14 @@ public class P2PScreen extends Screen {
     }
 
     private void extractStatus(GuiGraphicsExtractor graphics) {
-        String current = this.status;
-        if (current == null || current.isEmpty()) return;
-        int color = switch (this.statusKind) {
+        P2PManager.Status current = this.status;
+        if (current == null) return;
+        int color = switch (current.kind()) {
             case OK -> COLOR_OK;
             case ERROR -> COLOR_ERROR;
             case INFO -> COLOR_WARN;
         };
-        String shown = ellipsize(this.font, current, this.width - 60);
+        String shown = ellipsize(this.font, current.text().getString(), this.width - 60);
         int w = this.font.width(shown);
         int cx = this.width / 2;
         int x0 = cx - (w + 18) / 2;
@@ -866,9 +818,7 @@ public class P2PScreen extends Screen {
         this.minecraft.setScreenAndShow(parent);
     }
 
-    // ------------------------------------------------------------------ Widgets
-
-    /** Vanilla-looking tab (same sprites as the Create World screen) that switches this screen's tab. */
+    /** Uses the tab sprites from the Create World screen. */
     private final class TabButton extends AbstractButton {
         private static final WidgetSprites SPRITES = new WidgetSprites(
                 Identifier.withDefaultNamespace("widget/tab_selected"),

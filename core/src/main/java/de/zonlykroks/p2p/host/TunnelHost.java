@@ -19,15 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
-/**
- * Host side of the serverless hole-punching tunnel.
- *
- * <p>Workflow: the host produces an offer code (its candidate endpoints). A guest answers with a reply
- * code containing the guest's candidates. Both sides then continuously send hole-punching UDP probes to
- * each other's candidates from their tunnel sockets until the NAT mappings cross and the guest's HELLO
- * reaches the host. No signaling server or relay is involved; {@link #discoverPublicAddress} can optionally add
- * a public candidate via a router port forward (PCP / NAT-PMP / UPnP) or a STUN lookup.</p>
- */
+/** Punches toward each guest and forwards their streams to the LAN server. */
 public final class TunnelHost implements AutoCloseable {
 
     private final TunnelEndpoint endpoint;
@@ -44,18 +36,22 @@ public final class TunnelHost implements AutoCloseable {
 
     private static final class Guest {
         final long id;
+        final String name;
         final List<InetSocketAddress> candidates;
         volatile InetSocketAddress remote;
 
-        Guest(long id, List<InetSocketAddress> candidates) {
+        Guest(long id, String name, List<InetSocketAddress> candidates) {
             this.id = id;
+            this.name = name;
             this.candidates = candidates;
         }
     }
 
-    /** Immutable snapshot of a friend attached to the host, for UI display. */
-    public record GuestInfo(long id, int index, boolean connected, InetSocketAddress remote, int connections) {
+    /** {@code name} is whatever the guest put in their code; empty if it came from a version without names. */
+    public record GuestInfo(long id, int index, String name, boolean connected, InetSocketAddress remote, int connections) {
     }
+
+    public enum ReplyError { INVALID, WRONG_ROOM, WRONG_SESSION, DUPLICATE }
 
     private TunnelHost(TunnelEndpoint endpoint, String room, byte[] token, int lanPort,
                        List<InetSocketAddress> candidates, Consumer<String> log) {
@@ -84,11 +80,10 @@ public final class TunnelHost implements AutoCloseable {
         host.punchThread = Thread.startVirtualThread(host::punchLoop);
         log.accept("[P2P] hosting room " + Codec.formatRoomCode(room) + " on LAN port " + lanPort
                 + " (UDP " + endpoint.localPort() + ")");
-        log.accept("[P2P] offer candidates: " + Codec.formatCandidates(candidates));
+        log.accept("[P2P] offer candidates: " + Codec.redact(candidates));
         return host;
     }
 
-    /** Copy-paste code handed to the guest: contains our candidates and the room token. */
     public String offerCode() {
         synchronized (candidates) {
             return Codec.buildCode('A', room, token, List.copyOf(candidates));
@@ -112,7 +107,7 @@ public final class TunnelHost implements AutoCloseable {
                 publicAddress = result;
                 if (result.found()) Codec.addCandidate(candidates, result.external());
             }
-            if (result.found()) log.accept("[P2P] offer candidates: " + Codec.formatCandidates(candidates()));
+            if (result.found()) log.accept("[P2P] offer candidates: " + Codec.redact(candidates()));
             if (onDone != null) onDone.accept(result);
         });
     }
@@ -122,40 +117,33 @@ public final class TunnelHost implements AutoCloseable {
         return publicAddress;
     }
 
-    /**
-     * Accepts a guest's reply code and starts punching toward the guest's candidates.
-     *
-     * @return null on success, or a human-readable error message
-     */
-    public String addGuestReply(String rawReplyCode) {
+    /** @return null on success */
+    public ReplyError addGuestReply(String rawReplyCode) {
         Codec.PeerCode code = Codec.parseCode(rawReplyCode);
-        if (code == null || code.role() != 'B') return "Invalid reply code.";
-        if (!code.room().equalsIgnoreCase(room)) return "That reply code is for a different room.";
-        if (!MessageDigest.isEqual(code.token(), token)) return "That reply code belongs to a different host session.";
-        if (code.peerId() == 0) return "That reply code is missing a guest id.";
-        if (code.candidates().isEmpty()) return "That reply code contains no addresses.";
+        if (code == null || code.role() != 'B') return ReplyError.INVALID;
+        if (!code.room().equalsIgnoreCase(room)) return ReplyError.WRONG_ROOM;
+        if (!MessageDigest.isEqual(code.token(), token)) return ReplyError.WRONG_SESSION;
+        if (code.peerId() == 0) return ReplyError.INVALID;
         synchronized (guests) {
-            if (guests.containsKey(code.peerId())) return "That reply code was already added.";
-            guests.put(code.peerId(), new Guest(code.peerId(), List.copyOf(code.candidates())));
+            if (guests.containsKey(code.peerId())) return ReplyError.DUPLICATE;
+            guests.put(code.peerId(), new Guest(code.peerId(), code.name(), List.copyOf(code.candidates())));
         }
-        log.accept("[P2P] friend reply accepted, punching toward " + Codec.formatCandidates(code.candidates()));
+        log.accept("[P2P] friend reply accepted, punching toward " + Codec.redact(code.candidates()));
         return null;
     }
 
-    /** Snapshot of attached friends in the order they were added, with live tunnel connectivity. */
     public List<GuestInfo> guests() {
         synchronized (guests) {
             List<GuestInfo> out = new ArrayList<>(guests.size());
             int index = 1;
             for (Guest g : guests.values()) {
                 int open = endpoint.openConnectionCount(g.id);
-                out.add(new GuestInfo(g.id, index++, open > 0, g.remote, open));
+                out.add(new GuestInfo(g.id, index++, g.name, open > 0, g.remote, open));
             }
             return out;
         }
     }
 
-    /** Removes a friend and aborts all of their active tunnel connections. */
     public boolean removeGuest(long guestId) {
         Guest removed;
         synchronized (guests) {
@@ -209,7 +197,7 @@ public final class TunnelHost implements AutoCloseable {
             Socket socket = new Socket();
             socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), lanPort), 5000);
-            log.accept("[P2P] guest hole-punched through: " + (conn.directRemote() != null ? Codec.formatAddress(conn.directRemote()) : "?"));
+            log.accept("[P2P] guest hole-punched through: " + Codec.redact(conn.directRemote()));
             StreamPump.bridge(socket, conn);
         } catch (IOException e) {
             log.accept("[P2P] could not forward guest to LAN server: " + e.getMessage());
